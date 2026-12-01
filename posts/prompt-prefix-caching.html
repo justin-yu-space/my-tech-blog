@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>NPI 摘要的 system prompt 有 12000 token，一个空格让缓存命中率归零：前缀缓存踩坑记 · JIE 的技术博客</title>
+  <meta name="description" content="服务商说「重复的系统提示词自动打折」，我接上后账单从 840 变 839，几乎没动。排查两天发现前缀里拼了当前时间戳，字节级不一致直接 0 命中——缓存比想象中脆弱得多。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/prompt-prefix-caching.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="NPI 摘要的 system prompt 有 12000 token，一个空格让缓存命中率归零：前缀缓存踩坑记 · JIE 的技术博客" />
+  <meta property="og:description" content="服务商说「重复的系统提示词自动打折」，我接上后账单从 840 变 839，几乎没动。排查两天发现前缀里拼了当前时间戳，字节级不一致直接 0 命中——缓存比想象中脆弱得多。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/prompt-prefix-caching.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>NPI 摘要的 system prompt 有 12000 token，一个空格让缓存命中率归零：前缀缓存踩坑记</h1><div class="article-meta"><time datetime="2026-11-27">2026年11月27日</time><span>·</span><span>约 9 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=%E4%B8%8A%E4%B8%8B%E6%96%87%E7%BC%93%E5%AD%98">#上下文缓存</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/prompt-prefix-caching.html#sec-0" data-toc="sec-0">前缀缓存不是语义缓存：它比的是字节，不是意思</a></li><li><a href="posts/prompt-prefix-caching.html#sec-1" data-toc="sec-1">第一版：接了缓存，命中率 0%</a></li><li><a href="posts/prompt-prefix-caching.html#sec-2" data-toc="sec-2">工具定义的位置也能毁掉缓存</a></li><li><a href="posts/prompt-prefix-caching.html#sec-3" data-toc="sec-3">TTL 5 分钟：低峰期反而更贵</a></li><li><a href="posts/prompt-prefix-caching.html#sec-4" data-toc="sec-4">踩过的坑</a></li><li><a href="posts/prompt-prefix-caching.html#sec-5" data-toc="sec-5">结论</a></li></ul></details><div class="article-body">
+        <p>NPI 的工艺卡摘要 system prompt 很长：角色设定、8 个字段的抽取规则、12 个 few-shot 示例、输出格式约束，加起来约 12000 token。每次调模型都要重新喂一遍，200 份工艺卡就是 240 万输入 token。看到服务商支持 prompt prefix caching（缓存命中的输入 token 按 1/10 计费），我以为改个参数就能省 90%。接上第一周账单从 840 块变成 839 块——几乎没动。查了两天才找到原因，这篇完整记下。</p>
+        <h2 id="sec-0" tabindex="-1">前缀缓存不是语义缓存：它比的是字节，不是意思</h2>
+        <p>先厘清一个我一开始搞混的概念。语义缓存是把「意思相近的问答」复用之前的回答；前缀缓存是把「一模一样的提示词前缀」在服务端存下来，下次请求只要开头那段字节完全相同，就直接复用已处理的 KV，命中部分的输入 token 打 1 折。<strong>它不做任何语义匹配，一个空格、一个换行、一个字段顺序不同，就算 miss</strong>。这个区别决定了后面所有的坑。</p>
+        <h2 id="sec-1" tabindex="-1">第一版：接了缓存，命中率 0%</h2>
+        <p>我按文档在请求里加了缓存断点，跑了一批测试，响应 usage 里的 <code>cache_read_input_tokens</code> 一直是 0。翻请求日志发现，我的 system prompt 模板里拼了一行 <code>generated at 2026-11-20 09:31:42</code>——为了排查方便加的时间戳。每次请求这一行都不同，整个前缀从那行起就对不上，缓存永远 miss。删掉时间戳后，同一批请求的 <code>cache_read_input_tokens</code> 变成 11800，命中率从 0% 到 92%（剩下 8% 是字段集不同的请求）。</p>
+        <pre><code>def build_system_prompt(rules, examples):
+    stable = render_rules(rules)          # 角色 + 8 个字段规则，约 6800 token
+    variable = render_examples(examples)  # 12 个 few-shot，放断点之后
+    return [
+        {"type": "text", "text": stable,
+         "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": variable},
+    ]
+
+usage = resp["usage"]
+cached_ratio = usage["cache_read_input_tokens"] / usage["input_tokens"]
+if cached_ratio < 0.6:
+    alert("prefix cache degraded: %.2f" % cached_ratio)</code></pre>
+        <p>还有个教训：<strong>断点要落在「稳定且足够长」的文本末尾</strong>。服务商要求缓存段至少 1024 token，我最初把断点放在只有 400 token 的角色设定后面，直接收到 400 报错 <code>cache_control blocks must be at least 1024 tokens</code>。把角色设定 + 8 个字段规则（合计约 6800 token）合成第一段才通过。</p>
+        <h2 id="sec-2" tabindex="-1">工具定义的位置也能毁掉缓存</h2>
+        <p>第二个坑更隐蔽。我给摘要任务配了 3 个工具（查工艺参数、查变更记录、写库），工具定义默认被序列化在 system prompt 之后、用户消息之前。分批请求里我按阶段动态裁剪工具——A 阶段只给 2 个，B 阶段给 3 个。结果 B 阶段永远 miss，因为工具定义插在缓存前缀和用户消息之间，序列一变后面全失效。<strong>解法是工具定义固定全量，本阶段可用哪些工具改用 prompt 里的文本说明</strong>，让字节序列保持稳定。改完 B 阶段命中率也从 0% 上到 90%。</p>
+        <h2 id="sec-3" tabindex="-1">TTL 5 分钟：低峰期反而更贵</h2>
+        <p>缓存有 TTL，服务商默认 5 分钟（可配 1 小时但要贵 1.15 倍）。凌晨批量跑没问题，白天人工触发的摘要往往间隔超过 5 分钟，缓存全过期，命中率掉到 40%。更坑的是写入缓存本身加价（我这边写缓存 token 按 1.25 倍计费），命中率低于约 60% 时，前缀缓存反而比不用更贵。我把调用按时间聚成 4 分钟一批后，命中率回到 88%，月账单从 840 降到 310 块。关键认知是：<strong>缓存不是「开了就省」，是要算命中率门槛的</strong>。</p>
+        <h2 id="sec-4" tabindex="-1">踩过的坑</h2>
+        <p>坑一：只看请求数算命中率。92% 看着很美，实际命中的 token 只占总输入的 71%——有些请求前缀短、用户消息长。现在我自己记 <code>cached_tokens / input_tokens</code> 这个比值，低于 60% 就报警。</p>
+        <p>坑二：改了 few-shot 的顺序，顺手把「输出格式约束」从示例后挪到了示例前，那一段又变进缓存段，字节全变，命中率归零一整天。规则很简单：<strong>缓存段一旦上线就冻结，任何改动都当作新版本重新预热</strong>。</p>
+        <h2 id="sec-5" tabindex="-1">结论</h2>
+        <p>前缀缓存是个「细节全在字节里」的优化。三条结论：第一，把前缀当成不可变常量来设计，别拼时间戳、别拼随机 id、别动态裁剪工具；第二，断点要落在稳定且超过最低 token 门槛的位置；第三，算清命中率门槛和 TTL，低峰期宁可关掉缓存。做完后 NPI 的 12000 token system prompt 从每份全价变成每份 1 折，月账单 840 → 310。这个优化没有新增任何模型能力，纯粹是把「重复的东西别重复算」做到了字节级。</p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="query-rewriting-hyde.html"><span>← 更新一篇</span><strong>给 file-manager 检索加了查询改写：Recall@5 从 0.68 到 0.81，HyDE 却把结果拖回 0.71</strong></a><a class="post-nav-item" href="llm-fault-tolerance.html"><span>更旧一篇 →</span><strong>给 NPI 批量摘要加了容错层：一次 503 让 200 份工艺卡全崩，逐条落库 + 幂等键后失败率 3.1%→0.2%</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/prompt-prefix-caching.html#sec-0" data-toc="sec-0">前缀缓存不是语义缓存：它比的是字节，不是意思</a></li><li><a href="posts/prompt-prefix-caching.html#sec-1" data-toc="sec-1">第一版：接了缓存，命中率 0%</a></li><li><a href="posts/prompt-prefix-caching.html#sec-2" data-toc="sec-2">工具定义的位置也能毁掉缓存</a></li><li><a href="posts/prompt-prefix-caching.html#sec-3" data-toc="sec-3">TTL 5 分钟：低峰期反而更贵</a></li><li><a href="posts/prompt-prefix-caching.html#sec-4" data-toc="sec-4">踩过的坑</a></li><li><a href="posts/prompt-prefix-caching.html#sec-5" data-toc="sec-5">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

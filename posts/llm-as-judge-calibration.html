@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>让模型给工作日报打分，和人工评分相关性只有 0.42：加了锚点和位置对调后到 0.79 · JIE 的技术博客</title>
+  <meta name="description" content="用 LLM 当裁判评周报质量，分数看着挺合理，一对照人工评分几乎不相关。位置、长度、自我偏好三个偏见轮番上阵，最后靠 rubric 锚点 + 顺序对调把它校准到能用。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/llm-as-judge-calibration.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="让模型给工作日报打分，和人工评分相关性只有 0.42：加了锚点和位置对调后到 0.79 · JIE 的技术博客" />
+  <meta property="og:description" content="用 LLM 当裁判评周报质量，分数看着挺合理，一对照人工评分几乎不相关。位置、长度、自我偏好三个偏见轮番上阵，最后靠 rubric 锚点 + 顺序对调把它校准到能用。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/llm-as-judge-calibration.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>让模型给工作日报打分，和人工评分相关性只有 0.42：加了锚点和位置对调后到 0.79</h1><div class="article-meta"><time datetime="2026-11-26">2026年11月26日</time><span>·</span><span>约 11 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=%E8%AF%84%E6%B5%8B">#评测</a><a class="tag" href="tags.html?tag=%E5%AE%9E%E8%B7%B5">#实践</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/llm-as-judge-calibration.html#sec-0" data-toc="sec-0">第一版：一句「打个分」，分数全挤在 4 分</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-1" data-toc="sec-1">三个偏见轮番上阵</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-2" data-toc="sec-2">第一剂药：rubric 加锚点样例</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-3" data-toc="sec-3">第二剂药：位置对调 + 长度归一</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-4" data-toc="sec-4">校准：拿人工盲评当尺子</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-5" data-toc="sec-5">踩过的坑</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-6" data-toc="sec-6">结论</a></li></ul></details><div class="article-body">
+        <p>工作日报系统里有个需求：每周要评出「主动性最强」的员工，靠主管人工读 180 份日报，两天才能出结果。我想偷个懒——让模型读一遍直接打分。第一次跑出来的分数看着很像那么回事，1 到 5 分均匀分布，还写了点评。直到我把主管的盲评结果拿出来对照，Spearman 相关系数只有 0.42，基本等于随机排序。这篇记下我怎么把一个「看起来很懂」的 LLM 裁判，校准到一个勉强可信的评分器。</p>
+        <h2 id="sec-0" tabindex="-1">第一版：一句「打个分」，分数全挤在 4 分</h2>
+        <p>我的 prompt 只有一句：「请评估这份周报的主动性，打 1-5 分并说明理由。」跑完 180 份，我做了个直方图，发现 71% 的周报都得了 4 分，1 分和 5 分各只有两三份。模型对「主动性」这种抽象维度的判断，退化为一种保守的默认打分——它不敢给低分，也不轻易给满分。更糟的是和主管盲评对照后相关性只有 0.42。那一刻我意识到，<strong>模型不是在评分，它是在表演评分</strong>。</p>
+        <h2 id="sec-1" tabindex="-1">三个偏见轮番上阵</h2>
+        <p>我拿 40 份有人工分数的样本做诊断，找出三个系统性偏见。一是<strong>位置偏见</strong>：同一份周报放在对比列表的第一个，比放在第三个平均多得 0.6 分——模型倾向于给靠前的选项更高分。二是<strong>长度偏见</strong>：把一份普通周报机械地扩写（复制粘贴凑字数）后，分数从 3.1 涨到 4.2，而内容质量没变。三是<strong>自我偏好</strong>：如果 prompt 里带了「这是 AI 辅助生成的周报」这类字样，评分会偏高一点点，因为模型对自己的输出风格更熟悉。三个偏见叠在一起，相关性 0.42 就不奇怪了。</p>
+        <h2 id="sec-2" tabindex="-1">第一剂药：rubric 加锚点样例</h2>
+        <p>我不再问「打分」，而是先定义什么叫 1 分、什么叫 5 分——写一版评分细则（rubric），每个分数档配一段真实的历史日报片段作为锚点。让模型和这些锚点比，而不是凭空给分。这一版 prompt 里有将近 900 字的细则和 5 个锚点样例，token 成本涨了，但分数分布终于拉开了，相关性从 0.42 升到 0.61。</p>
+        <pre><code>RUBRIC = """你是日报评审员。按以下锚点给「主动性」打分(1-5)：
+1分：只罗列被动完成的任务，无问题无思考。例：「今日完成A、B任务。」
+3分：完成工作并记录问题，但无改进动作。例：「完成A，遇到B异常，已反馈。」
+5分：主动发现问题并推动闭环，有量化结果。例：「发现良率下降3%，自行排查定位夹具磨损，更换后恢复，已同步SOP。」
+先逐条对照锚点说明匹配理由，再给分。只输出 JSON。"""</code></pre>
+        <p>有个细节值得记：我先让模型写「匹配理由」再给分，而不是直接给分，这个「先解释后结论」的顺序让相关性又涨了 0.04。模型一旦先把原文证据摆出来，就不太好意思凭印象乱给分了。</p>
+        <h2 id="sec-3" tabindex="-1">第二剂药：位置对调 + 长度归一</h2>
+        <p>针对位置偏见，我用了最笨也最有效的办法：每份周报评两遍，一遍放列表第一、一遍放最后，取两次分数的平均值。成本翻倍，但位置带来的 0.6 分偏差基本被抵消。针对长度偏见，我在送进模型前把每份日报截断到 800 字（超出部分只保留带数字和动词的句子），避免「字数多=分高」的假象。</p>
+        <pre><code>def judge_report(report, rubric, client):
+    def score(text, order):
+        msgs = [{"role": "system", "content": rubric},
+                {"role": "user", "content": json.dumps({
+                    "target": text,
+                    "anchors": ANCHORS,
+                    "order": order
+                }, ensure_ascii=False)}]
+        out = client.chat.completions.create(
+            model="judge-model", temperature=0, messages=msgs)
+        return json.loads(out.choices[0].message.content)["score"]
+    # 同一份评两次，位置互换取均值，抵消位置偏见
+    a = score(normalize_len(report), "first")
+    b = score(normalize_len(report), "last")
+    return (a + b) / 2</code></pre>
+        <h2 id="sec-4" tabindex="-1">校准：拿人工盲评当尺子</h2>
+        <p>最后一步是校准。我让两位主管对 40 份日报独立盲评，取两人一致的部分当金标准，然后调 rubric 的锚点和 prompt，看相关系数怎么变。过程是纯工程式的迭代：改一版，跑一遍 40 份，算一次 Spearman。最终 0.42 → 0.61（加锚点）→ 0.72（先解释后给分）→ 0.79（位置对调 + 长度归一）。剩下的 0.21 差距主要来自「主管知道某员工这周在做难项目」这类模型拿不到的上下文——这部分我认为不该强求消除，评分器本来就该只评文本里写得出来的东西。</p>
+        <h2 id="sec-5" tabindex="-1">踩过的坑</h2>
+        <p>坑一：我用生成周报的那个模型去评周报，后来发现它对自家文风有明显偏爱，换成另一个厂商的模型当裁判后相关性涨了 0.05。<strong>裁判要和被评对象解耦。</strong>坑二：<code>temperature</code> 忘设成 0，同一份日报两次评出 3 分和 5 分，相关系数直接崩。坑三：金标准本身不可靠——两位主管盲评的一致率只有 68%。我又加了一轮讨论定标，把分歧样本剔掉后才敢当尺子用。<strong>尺子本身歪的时候，校准出来的结果只会更歪。</strong></p>
+        <h2 id="sec-6" tabindex="-1">结论</h2>
+        <p>用 LLM 当裁判不是「让它打个分」这么简单，它更像一个需要校准的测量仪器。这次最大的收获是：<strong>LLM 评分天然带着位置、长度、自我偏好三种系统误差，不校准的话，它给出的分数只是「像分数」的文本而已。</strong>rubric 锚点解决标准模糊，位置对调解决顺序偏见，长度归一解决字数幻觉，人工盲评做最终标尺。现在这个评分器只用来做初筛排名，最终决定仍由主管拍板——把模型放在「减少 80% 阅读量」的位置，而不是「代替人判断」的位置，这才是对它能力的正确估计。</p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="function-calling-strict-schema.html"><span>← 更新一篇</span><strong>给 PDF 工具箱接 Function Calling 抽发票字段：strict 模式下 5 个字段全返回 null，我差点以为是模型瞎了</strong></a><a class="post-nav-item" href="vector-db-hnsw-tuning.html"><span>更旧一篇 →</span><strong>给 file-manager 挑向量库：HNSW 的 M 从 16 调到 48，召回率 0.83→0.97，内存也翻了一倍</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/llm-as-judge-calibration.html#sec-0" data-toc="sec-0">第一版：一句「打个分」，分数全挤在 4 分</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-1" data-toc="sec-1">三个偏见轮番上阵</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-2" data-toc="sec-2">第一剂药：rubric 加锚点样例</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-3" data-toc="sec-3">第二剂药：位置对调 + 长度归一</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-4" data-toc="sec-4">校准：拿人工盲评当尺子</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-5" data-toc="sec-5">踩过的坑</a></li><li><a href="posts/llm-as-judge-calibration.html#sec-6" data-toc="sec-6">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

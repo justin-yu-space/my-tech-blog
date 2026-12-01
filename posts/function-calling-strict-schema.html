@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>给 PDF 工具箱接 Function Calling 抽发票字段：strict 模式下 5 个字段全返回 null，我差点以为是模型瞎了 · JIE 的技术博客</title>
+  <meta name="description" content="以为一行 strict=true 就能保证字段齐全，结果先吃两个 400，又碰到「格式全对、值全错」。严格模式管得了格式，管不了语义——最后靠可空类型 + 逐字段校验才把准确率从 78% 拉到 96%。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/function-calling-strict-schema.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="给 PDF 工具箱接 Function Calling 抽发票字段：strict 模式下 5 个字段全返回 null，我差点以为是模型瞎了 · JIE 的技术博客" />
+  <meta property="og:description" content="以为一行 strict=true 就能保证字段齐全，结果先吃两个 400，又碰到「格式全对、值全错」。严格模式管得了格式，管不了语义——最后靠可空类型 + 逐字段校验才把准确率从 78% 拉到 96%。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/function-calling-strict-schema.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>给 PDF 工具箱接 Function Calling 抽发票字段：strict 模式下 5 个字段全返回 null，我差点以为是模型瞎了</h1><div class="article-meta"><time datetime="2026-11-26">2026年11月26日</time><span>·</span><span>约 10 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=Function%20Calling">#Function Calling</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/function-calling-strict-schema.html#sec-0" data-toc="sec-0">第一版：让模型「输出 JSON」，字段缺失率 22%</a></li><li><a href="posts/function-calling-strict-schema.html#sec-1" data-toc="sec-1">严格模式：我以为一行参数就够了</a></li><li><a href="posts/function-calling-strict-schema.html#sec-2" data-toc="sec-2">严格模式管格式，管不了语义</a></li><li><a href="posts/function-calling-strict-schema.html#sec-3" data-toc="sec-3">踩过的坑</a></li><li><a href="posts/function-calling-strict-schema.html#sec-4" data-toc="sec-4">结论</a></li></ul></details><div class="article-body">
+        <p>PDF 工具箱里一直有个半成品功能：从报销发票里抽出金额、日期、供应商、税号，填进台账。第一版我用一句 prompt「请输出 JSON」让模型自己组装字段，格式飘得厉害——有时裹一层 markdown 代码块，有时把金额写成带人民币符号的字符串，有时干脆漏掉税号。这周我把它换成 Function Calling 的严格模式（Structured Outputs），以为一行 <code>strict=True</code> 就万事大吉，结果先撞了两个 400 报错，又发现严格模式救不了「格式全对、值全错」。这篇记下我踩的坑和最后落地的参数。</p>
+        <h2 id="sec-0" tabindex="-1">第一版：让模型「输出 JSON」，字段缺失率 22%</h2>
+        <p>最早的实现是 prompt 末尾加一句「只返回 JSON，字段包括 amount、date、vendor、tax_id、invoice_no」。我拿 120 张真实发票（脱敏后）跑了一遍，字段完整率只有 78%：22% 的发票至少缺一个字段，其中税号缺失最严重，因为很多发票上写的是「统一社会信用代码」而不是「税号」，模型不会自动对应。那阵子我每天都写一堆正则去擦屁股——去掉代码块围栏、把「￥1,280.00」清洗成 1280.0、把中文日期转成 ISO 格式。这种「生成后清洗」的代码越堆越多，我意识到问题不在清洗，在于输出格式根本没有被约束。</p>
+        <h2 id="sec-1" tabindex="-1">严格模式：我以为一行参数就够了</h2>
+        <p>Function Calling 配 <code>strict=True</code> 后，服务端会保证模型输出严格符合我给的 JSON Schema——字段名、类型、必填项都不会跑偏，理论上我那些清洗代码全可以删。于是我把 schema 写好后直接调用，结果收到两个 400：</p>
+        <pre><code>400 Invalid 'tools[0].function.parameters':
+    expected schema to have 'additionalProperties' set to 'false'
+400 Invalid function_call:
+    'tools[0].function.parameters.properties.amount' must be required
+    in the 'required' array when strict mode is enabled</code></pre>
+        <p>这两个报错把严格模式的两条硬规矩摆到了台面上：<strong>所有字段都必须列进 required，且必须显式声明 additionalProperties=false</strong>。它不允许「可选字段」这种模糊状态，因为约束引擎要保证输出结构完全确定。我一开始把 tax_id 设成可选（有些发票确实没有），想靠 omit 表达「没抽到」，这在严格模式下直接被拒。</p>
+        <p>解法是用可空类型替代「可选字段」：字段照旧全部 required，但类型写成 <code>["string", "null"]</code>，抽不到就显式返回 null。这反而是个好事——下游再也不用区分「字段不存在」和「字段为 null」，两种状态统一了。</p>
+        <pre><code>INVOICE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "extract_invoice",
+        "description": "从发票文本中抽取结构化字段，抽不到填 null，不要猜测。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "amount":   {"type": ["number", "null"], "description": "价税合计数值，纯数字"},
+                "date":     {"type": ["string", "null"], "description": "开票日期 YYYY-MM-DD"},
+                "vendor":   {"type": ["string", "null"], "description": "销售方名称"},
+                "tax_id":   {"type": ["string", "null"], "description": "销售方统一社会信用代码"},
+                "invoice_no": {"type": ["string", "null"], "description": "发票号码"}
+            },
+            "required": ["amount", "date", "vendor", "tax_id", "invoice_no"],
+            "additionalProperties": False
+        },
+        "strict": True
+    }
+}</code></pre>
+        <h2 id="sec-2" tabindex="-1">严格模式管格式，管不了语义</h2>
+        <p>接上严格模式后，格式问题一夜消失：120 张发票的输出全部合规，可以按字段名直接取值，清洗代码删了六十多行。但我高兴得太早——抽查发现有一张发票的 <code>amount</code> 填了 128.0，而票面价税合计是 1280.0，少了一位。格式完全合法，类型也对，值却是错的。还有一张把「开票日期」当成了「校验码日期」。</p>
+        <p>这就是我这次最大的认知修正：<strong>严格模式保证的是「输出的形状」，不是「输出的内容」</strong>。模型依然可能在合法的结构里填一个错误的值。所以校验不能省，但要换一种校验——不再是修格式，而是查语义。我加了两道程序侧的检查。</p>
+        <pre><code>def validate_invoice(data, raw_text):
+    errs = []
+    if data["amount"] is not None and data["amount"] <= 0:
+        errs.append("amount_nonpositive")
+    if data["date"] and not re.match(r"^20\d{2}-\d{2}-\d{2}$", data["date"]):
+        errs.append("date_bad_format")
+    if data["tax_id"] and len(data["tax_id"]) not in (18, 20):
+        errs.append("tax_id_bad_length")
+    # 数值必须能在原文里找到对应数字串，防止少一位/多一位
+    if data["amount"] is not None:
+        cand = {f"{data['amount']:.2f}", f"{data['amount']:.0f}"}
+        if not any(c in raw_text for c in cand):
+            errs.append("amount_not_in_source")
+    return errs</code></pre>
+        <p>其中 <code>amount_not_in_source</code> 这条最管用，它专门抓那种「格式对、数字错一位」的情况。命中校验的发票不自动入账，转人工复核队列。120 张跑下来，字段完整率从 78% 升到 100%（缺字段变显式 null），准确率（值也对）从 78% 升到 96%，剩下 4% 全被校验拦下来转人工，没有一个错误值流进台账。</p>
+        <h2 id="sec-3" tabindex="-1">踩过的坑</h2>
+        <p>坑一：strict 模式下不支持 <code>description</code> 之外的复杂 schema 特性。我一开始想用 <code>pattern</code> 约束日期格式，返回报错 <code>Unsupported parameter: 'pattern' is not supported with strict mode</code>。格式校验只能挪到应用层自己做，上面那段正则就是这么来的。</p>
+        <p>坑二：枚举字段的幻觉。我给发票类型加了 enum <code>["增值税专用发票", "普通发票"]</code>，以为能把类型锁死。结果模型对看不清的票会「猜一个最像的」填进去——enum 只会限制取值范围，不会阻止模型在范围内瞎选。后来我给 enum 加了一个显式的 <code>"无法识别"</code> 选项，看不清就选它，误判率从 9% 降到 2%。</p>
+        <p>坑三：并行抽多张发票时我用了同一个工具定义、把 20 张票拼在一条消息里，结果模型只返回了一个函数调用。Function Calling 一次可以返回多个 call，但前提是得在 prompt 里明确要求「对每张发票各调用一次」，并且用 <code>parallel_tool_calls=True</code>。加上之后才真正并行，20 张票的耗时从串行 42 秒降到 6 秒。</p>
+        <h2 id="sec-4" tabindex="-1">结论</h2>
+        <p>这次的结论有点反直觉：<strong>Function Calling 的严格模式解决的是「输出能不能被程序用」，不是「输出对不对」</strong>。它值钱的地方在于把字段缺失率从 22% 干到 0、把六十多行清洗代码删掉；而值错的问题，还得靠领域校验和「数字必须能在原文找到」这类硬规则去兜。我现在的实现是三层：schema 约束形状、可空类型表达缺失、应用层校验语义，出错的转人工。<strong>别指望一个 strict 参数替代全部工程质量。</strong></p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="pii-redaction-before-api.html"><span>← 更新一篇</span><strong>日报发给云端模型前我先做了一层脱敏：正则 + 本地小模型双通道，泄露 0 例但回填踩了四个坑</strong></a><a class="post-nav-item" href="llm-as-judge-calibration.html"><span>更旧一篇 →</span><strong>让模型给工作日报打分，和人工评分相关性只有 0.42：加了锚点和位置对调后到 0.79</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/function-calling-strict-schema.html#sec-0" data-toc="sec-0">第一版：让模型「输出 JSON」，字段缺失率 22%</a></li><li><a href="posts/function-calling-strict-schema.html#sec-1" data-toc="sec-1">严格模式：我以为一行参数就够了</a></li><li><a href="posts/function-calling-strict-schema.html#sec-2" data-toc="sec-2">严格模式管格式，管不了语义</a></li><li><a href="posts/function-calling-strict-schema.html#sec-3" data-toc="sec-3">踩过的坑</a></li><li><a href="posts/function-calling-strict-schema.html#sec-4" data-toc="sec-4">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

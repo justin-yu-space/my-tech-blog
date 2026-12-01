@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒 · JIE 的技术博客</title>
+  <meta name="description" content="推理模型不是万能升级。同样的工艺卡冲突判断题，普通模型 1.2 秒给出 71%，推理模型想 8.4 秒给到 88%——但把它用在发票字段抽取上，准确率反而掉了 6 个点。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/reasoning-model-tradeoff.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒 · JIE 的技术博客" />
+  <meta property="og:description" content="推理模型不是万能升级。同样的工艺卡冲突判断题，普通模型 1.2 秒给出 71%，推理模型想 8.4 秒给到 88%——但把它用在发票字段抽取上，准确率反而掉了 6 个点。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/reasoning-model-tradeoff.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</h1><div class="article-meta"><time datetime="2026-11-30">2026年11月30日</time><span>·</span><span>约 10 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=%E6%8E%A8%E7%90%86%E6%A8%A1%E5%9E%8B">#推理模型</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/reasoning-model-tradeoff.html#sec-0" data-toc="sec-0">先分清楚哪些题值得「想」</a></li><li><a href="posts/reasoning-model-tradeoff.html#sec-1" data-toc="sec-1">三个坑：预算、超时、成本</a></li><li><a href="posts/reasoning-model-tradeoff.html#sec-2" data-toc="sec-2">落地：按任务类型分流，而不是全量替换</a></li><li><a href="posts/reasoning-model-tradeoff.html#sec-3" data-toc="sec-3">结论</a></li></ul></details><div class="article-body">
+        <p>看到推理模型在数学题上的表现，我第一反应是把它整个换进 NPI 工艺问答链路，以为准确率会白捡一截。结果一周跑下来，结论比我预想的复杂得多：在「两份工艺卡的淬火温度对不上，该信哪份」这类需要多步权衡的题上，它确实把准确率从 71% 拉到 88%；但换到「从 PDF 发票里抽 8 个字段」这种纯抽取任务，准确率反而从 96% 掉到 90%，延迟还翻了 7 倍。这篇记下我做的那组对照实验、踩过的三个坑，以及最后落地的分流式路由。</p>
+        <h2 id="sec-0" tabindex="-1">先分清楚哪些题值得「想」</h2>
+        <p>我没有凭感觉换模型，而是把手头的任务分成两类跑对照。第一类是判断/推理题：工艺卡冲突取舍、硬度换算的边界判定、日报内容是否达标。第二类是确定性抽取题：发票字段抽取、文件自动归类、embedding 前的文本清洗。每类各 200 条标注样本，temperature 设 0，普通模型和推理模型各跑一遍，其余参数不动。结论很清楚：推理题上推理模型平均 +17 个点；抽取题上它 -6 个点，且 p95 延迟从 1.2 秒涨到 8.4 秒。原因不难懂——抽取题的答案已经在文本表面，多想的那些 token 只是在给幻觉制造机会。</p>
+        <h2 id="sec-1" tabindex="-1">三个坑：预算、超时、成本</h2>
+        <p>第一个坑是思考预算被截断。推理模型有个 <code>max_tokens</code> 之外的「推理预算」参数，我一开始按普通模型的经验设成 1024，结果复杂题的推理链没走完就被打断，返回的 <code>finish_reason</code> 是 <code>length</code>，答案直接缺失。提到 4096 后才稳定，但代价是 token 消耗涨了 6 倍。第二个坑是网关超时：我的 HTTP 客户端超时设的 10 秒，推理模型 p99 能到 11 秒，批量跑时频繁触发 <code>ReadTimeout</code>，被上层当成失败重试，等于把同一道题烧了两遍钱。第三个坑是成本：单条推理 8.4 秒、token 是普通模型的 6 倍，如果全量切换，月账单会从 310 元冲到 1900 元。</p>
+        <h2 id="sec-2" tabindex="-1">落地：按任务类型分流，而不是全量替换</h2>
+        <p>最后的方案是加一层分流：先用规则和一个小模型判断任务类型，抽取类走普通模型，判断类才走推理模型，并且只对置信度低于阈值的题升级。下面是我实际用的路由骨架：</p>
+        <pre><code>def route_model(task: str, query: str, baseline_conf: float):
+    """抽取类直接走快模型；判断类低置信度才升级到推理模型。"""
+    EXTRACT_TASKS = {"invoice_fields", "classify", "clean_text"}
+    if task in EXTRACT_TASKS or baseline_conf &gt;= 0.85:
+        return call_llm(model="gpt-4o-mini", temperature=0, max_tokens=512)
+    return call_llm(
+        model="reasoning-model",
+        reasoning_budget=4096,
+        timeout=30,          # 网关超时必须大于推理 p99
+        max_tokens=1024,
+    )</code></pre>
+        <p>分流后整体准确率回到 86%，接近全量推理的 88%，但月账单压到 520 元，p95 延迟 2.1 秒。这个折中比「全量升级」实用得多。</p>
+        <h2 id="sec-3" tabindex="-1">结论</h2>
+        <p>推理模型是一次昂贵的升级，不是免费的准确率。它值不值，取决于题目是否真的需要多步推理：需要权衡的判断题能吃到 +17 个点，答案就在文本表面的抽取题反而不升反降。我的落地原则是三条：按任务类型分流、只对低置信度样本升级、把超时和预算按推理模型的真实分位数重设。别把推理模型当默认选项——先拿 200 条标注样本跑一遍对照，再决定它该出现在链路的哪一段。</p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="self-consistency-vote.html"><span>← 更新一篇</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a class="post-nav-item" href="abstention-gate-hallucination.html"><span>更旧一篇 →</span><strong>检索不到时它编了一个淬火温度：给 NPI 问答加拒答门控，幻觉 18% → 2%</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="abstention-gate-hallucination.html"><span>2026年11月30日</span><strong>检索不到时它编了一个淬火温度：给 NPI 问答加拒答门控，幻觉 18% → 2%</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/reasoning-model-tradeoff.html#sec-0" data-toc="sec-0">先分清楚哪些题值得「想」</a></li><li><a href="posts/reasoning-model-tradeoff.html#sec-1" data-toc="sec-1">三个坑：预算、超时、成本</a></li><li><a href="posts/reasoning-model-tradeoff.html#sec-2" data-toc="sec-2">落地：按任务类型分流，而不是全量替换</a></li><li><a href="posts/reasoning-model-tradeoff.html#sec-3" data-toc="sec-3">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

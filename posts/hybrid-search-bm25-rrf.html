@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大 · JIE 的技术博客</title>
+  <meta name="description" content="纯向量检索把「X374X」这种编号揉成了语义，怎么搜都搜不准；纯 BM25 又看不懂「上次那个淬火工艺文件」。两路召回都对，但把分数直接相加是一个价值 2000 字的坑。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/hybrid-search-bm25-rrf.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大 · JIE 的技术博客" />
+  <meta property="og:description" content="纯向量检索把「X374X」这种编号揉成了语义，怎么搜都搜不准；纯 BM25 又看不懂「上次那个淬火工艺文件」。两路召回都对，但把分数直接相加是一个价值 2000 字的坑。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/hybrid-search-bm25-rrf.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</h1><div class="article-meta"><time datetime="2026-12-01">2026年12月1日</time><span>·</span><span>约 11 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=%E6%B7%B7%E5%90%88%E6%A3%80%E7%B4%A2">#混合检索</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/hybrid-search-bm25-rrf.html#sec-0" data-toc="sec-0">第一版：把两路分数加权相加，结果 BM25 一家独大</a></li><li><a href="posts/hybrid-search-bm25-rrf.html#sec-1" data-toc="sec-1">改用 RRF：只看排名，不看分数</a></li><li><a href="posts/hybrid-search-bm25-rrf.html#sec-2" data-toc="sec-2">第二个坑：中文分词让 BM25 整路归零</a></li><li><a href="posts/hybrid-search-bm25-rrf.html#sec-3" data-toc="sec-3">结果和代价</a></li><li><a href="posts/hybrid-search-bm25-rrf.html#sec-4" data-toc="sec-4">结论</a></li></ul></details><div class="article-body">
+        <p>file-manager 的全局检索一直有个说不清的别扭：搜「淬火工艺卡」这类自然语言描述，向量检索很准；但用户真正在用的搜索词，一半以上是「X374X」「NPI-2024-087」这种编号和精确文件名，这时候向量检索就像近视眼——它把编号当成普通 token 揉进语义空间，返回一堆「看起来相关」的文件，真正那份却排在第 8 位。我统计了 300 条真实查询日志，纯向量检索的 Recall@5 只有 0.72，纯 BM25 在这些编号查询上能到 0.9，但换成语义查询又掉到 0.61。结论很直白：不是换模型能解决的，得两路一起上。</p>
+        <h2 id="sec-0" tabindex="-1">第一版：把两路分数加权相加，结果 BM25 一家独大</h2>
+        <p>我最自然的想法是各取 0.5 权重相加。BM25 分数轻易到 8 到 20，cosine 相似度挤在 0.7 到 0.95，量级差了一个数量级——加权相加的结果几乎等于只看 BM25，语义那一路形同虚设。实测混合后的 Recall@5 是 0.73，比纯 BM25 还低。这个坑的根源不是权重没调好，而是两路分数根本不在同一个尺度上，调权重只是治标。</p>
+        <h2 id="sec-1" tabindex="-1">改用 RRF：只看排名，不看分数</h2>
+        <p>RRF（Reciprocal Rank Fusion）绕开了尺度问题：它把每路结果的排名取倒数相加，分数多少完全不重要。我用的公式是 <code>score(d) = sum(1 / (k + rank_i(d)))</code>。k 是平滑常数，越大越重视长尾、越小越只看头部。我扫了 k=5、20、60 三档，k=60 时 MRR 只有 0.63，因为第 10 名和第 1 名被拉得太近；k=20 时 MRR 到 0.79，成了最终选择。</p>
+        <pre><code>def rrf_fuse(bm25_hits, vec_hits, k=20):
+    """两路召回按排名融合，与分数尺度无关。"""
+    scores = {}
+    for rank, doc_id in enumerate(bm25_hits, start=1):
+        scores[doc_id] = scores.get(doc_id, 0) + 1.0 / (k + rank)
+    for rank, doc_id in enumerate(vec_hits, start=1):
+        scores[doc_id] = scores.get(doc_id, 0) + 1.0 / (k + rank)
+    return sorted(scores, key=scores.get, reverse=True)</code></pre>
+        <h2 id="sec-2" tabindex="-1">第二个坑：中文分词让 BM25 整路归零</h2>
+        <p>换上 RRF 后 BM25 那一路却经常返回空。查下来是分词：检索引擎默认按空格切词，「淬火工艺卡」被当成一整个 token，而库里文件名是「X374X_淬火_工艺卡_v3.pdf」，两边对不上。接上 jieba 的 <code>cut_for_search</code> 模式后召回恢复正常。还有一个反直觉的点：编号「X374X」必须作为一个整体 token 保留，不能切开，所以我在分词器里加了一条正则白名单，形如 <code>[A-Z]+[0-9]+</code> 的编号原样保留。这一条让编号查询的 Recall@5 又涨了 5 个点。</p>
+        <h2 id="sec-3" tabindex="-1">结果和代价</h2>
+        <p>最终混合检索在 300 条标注查询上 Recall@5 到 0.86、MRR 0.79，比两路各自最好的 0.72 高出一截。代价是延迟：单路 180 毫秒变双路并发 240 毫秒，加 RRF 融合后 260 毫秒。我试过两路串行，延迟直接翻倍到 420 毫秒，改成并发后才压住。索引体积也涨了——同一批 40 万块文本同时建 BM25 倒排和向量索引，磁盘多了 1.8 GB。</p>
+        <h2 id="sec-4" tabindex="-1">结论</h2>
+        <p>混合检索的价值不在于「两个模型比一个准」，而在于两路召回的误差是互补的：向量擅长语义、BM25 擅长字面编号，融合后互相兜底。真正的技术要点只有两条：别把不同尺度的分数相加，用 RRF 这种基于排名的方法；中文场景一定要单独处理分词和编号白名单，否则 BM25 那一路会静默失效。下次遇到「检索不准」，我会先看两路各自的召回，再决定是提模型还是补融合——大多数时候问题出在融合策略，不在模型。</p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="self-consistency-vote.html"><span>更旧一篇 →</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a><a href="abstention-gate-hallucination.html"><span>2026年11月30日</span><strong>检索不到时它编了一个淬火温度：给 NPI 问答加拒答门控，幻觉 18% → 2%</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/hybrid-search-bm25-rrf.html#sec-0" data-toc="sec-0">第一版：把两路分数加权相加，结果 BM25 一家独大</a></li><li><a href="posts/hybrid-search-bm25-rrf.html#sec-1" data-toc="sec-1">改用 RRF：只看排名，不看分数</a></li><li><a href="posts/hybrid-search-bm25-rrf.html#sec-2" data-toc="sec-2">第二个坑：中文分词让 BM25 整路归零</a></li><li><a href="posts/hybrid-search-bm25-rrf.html#sec-3" data-toc="sec-3">结果和代价</a></li><li><a href="posts/hybrid-search-bm25-rrf.html#sec-4" data-toc="sec-4">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

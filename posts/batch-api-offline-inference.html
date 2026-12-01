@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>把工作日报的周报生成搬进 Batch API：账单 312 → 165 元，代价是等 12 小时 · JIE 的技术博客</title>
+  <meta name="description" content="实时接口又快又贵，批量接口半价但要等。当周报是「周五晚上跑、周一早上看」的任务时，这笔账很好算——但第一次提交就吃了 400，还差点因为 24 小时窗口错过晨会。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/batch-api-offline-inference.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="把工作日报的周报生成搬进 Batch API：账单 312 → 165 元，代价是等 12 小时 · JIE 的技术博客" />
+  <meta property="og:description" content="实时接口又快又贵，批量接口半价但要等。当周报是「周五晚上跑、周一早上看」的任务时，这笔账很好算——但第一次提交就吃了 400，还差点因为 24 小时窗口错过晨会。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/batch-api-offline-inference.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>把工作日报的周报生成搬进 Batch API：账单 312 → 165 元，代价是等 12 小时</h1><div class="article-meta"><time datetime="2026-11-30">2026年11月30日</time><span>·</span><span>约 9 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=Batch%20API">#Batch API</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/batch-api-offline-inference.html#sec-0" data-toc="sec-0">为什么这批任务适合批量</a></li><li><a href="posts/batch-api-offline-inference.html#sec-1" data-toc="sec-1">第一版 JSONL：400 报错与 request_id 映射</a></li><li><a href="posts/batch-api-offline-inference.html#sec-2" data-toc="sec-2">部分失败：批次 completed 不等于全部成功</a></li><li><a href="posts/batch-api-offline-inference.html#sec-3" data-toc="sec-3">24 小时窗口带来的产品改动</a></li><li><a href="posts/batch-api-offline-inference.html#sec-4" data-toc="sec-4">踩过的坑</a></li><li><a href="posts/batch-api-offline-inference.html#sec-5" data-toc="sec-5">结论</a></li></ul></details><div class="article-body">
+        <p>工作日报系统每周五要给 60 多名员工各生成一份周报。之前走实时 Chat Completions 接口：并发拉到 8 路，周五晚上跑 40 分钟，撞上限流就整批重试，上个月账单 312 元。把这批「没人催着要、晚上跑完第二天看」的任务搬进 Batch API 之后，账单降到 165 元，但第一次提交直接吃了 400，还差点因为 24 小时的完成窗口错过周一晨会。这篇记下迁移全过程，以及三个只有离线推理才会踩到的坑。</p>
+        <h2 id="sec-0" tabindex="-1">为什么这批任务适合批量</h2>
+        <p>判断标准其实就两条：<strong>用户是否在等即时结果</strong>、<strong>任务是否能一次性攒够量</strong>。周报两条都满足——没人会在周五晚上 8 点盯着屏幕等自己的周报，而 60 份报告正好可以打成一个批次。Batch API 的价格是实时接口的一半，限流也更宽松。反过来说，我在 file-manager 里做的「上传文件后即时摘要」就绝对不能搬过去，用户就站在那里等。</p>
+        <h2 id="sec-1" tabindex="-1">第一版 JSONL：400 报错与 request_id 映射</h2>
+        <p>Batch API 不吃普通请求，要上传一个 JSONL 文件，每行一个独立的请求。我第一次直接把请求体塞进去，接口回了 <code>400 Invalid request: 'custom_id' field is required</code>。补齐 <code>custom_id</code> 后能跑通了，这个字段是用来把结果映射回数据库的，我直接用「用户 ID + 周次」拼：</p>
+        <pre><code>import json
+from openai import OpenAI
+
+client = OpenAI()
+
+def build_jsonl(reports, model="gpt-4o-mini"):
+    lines = []
+    for r in reports:
+        lines.append(json.dumps({
+            "custom_id": "weekly_" + r["user_id"] + "_" + r["week"],
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": WEEKLY_PROMPT},
+                    {"role": "user", "content": r["raw"]}
+                ],
+                "temperature": 0.3,
+                "response_format": {"type": "json_object"}
+            }
+        }, ensure_ascii=False))
+    return "\n".join(lines) + "\n"</code></pre>
+        <p>提交之后拿到 <code>batch.id</code>，把这个 ID 写进 SQLite，前端就能显示「周报生成中」：</p>
+        <pre><code>batch = client.batches.create(
+    input_file_id=uploaded.id,
+    endpoint="/v1/chat/completions",
+    completion_window="24h"
+)
+db.execute("UPDATE weekly SET batch_id=? WHERE week=?",
+           (batch.id, week))</code></pre>
+        <h2 id="sec-2" tabindex="-1">部分失败：批次 completed 不等于全部成功</h2>
+        <p>第二个坑是语义上的。批次状态变成 <code>completed</code> 之后，我以为是 60 份全部成功，结果解析输出文件时发现 <code>error</code> 文件里有 2 条——某两个员工的原始日报里含超长表格，触发了 <code>context_length_exceeded</code>。批次级状态和单条级状态是两回事，解析时必须逐条判断：</p>
+        <pre><code>for line in result_text.splitlines():
+    item = json.loads(line)
+    if item["response"]["status_code"] != 200:
+        failed.append((item["custom_id"], item["response"]["body"]))
+        continue
+    content = item["response"]["body"]["choices"][0]["message"]["content"]
+    save_report(item["custom_id"], json.loads(content))</code></pre>
+        <p>我把这 2 条失败的报告降级重写（截断表格、只保留汇总行）后单独重提，才凑齐 60 份。<strong>「批次完成」只代表服务端处理完了，不代表每条都成功，这个区别必须在代码里显式处理。</strong></p>
+        <h2 id="sec-3" tabindex="-1">24 小时窗口带来的产品改动</h2>
+        <p>第三个坑是产品层面的。Batch API 给的是最长 24 小时的完成窗口，实际那批 60 份用了约 12 小时。这逼着我给周报加了一个状态机：<code>queued → running → completed / failed</code>，完成前前端显示进度而不是空白，完成后发邮件通知。以前是「点了就等 40 秒」，现在是「周五提交、周一收货」，用户预期完全不一样，我在提交按钮旁边加了一句「通常次日早晨完成」才没有同事来问「是不是卡住了」。</p>
+        <h2 id="sec-4" tabindex="-1">踩过的坑</h2>
+        <p>除了上面三个，还有两个小的：一是 <code>custom_id</code> 长度有限制，我一开始把整个标题拼进去，报 <code>Invalid 'custom_id': must be 64 characters or less</code>，改成「用户 ID + 周次」后只有 20 来个字符；二是时区，<code>completion_window="24h"</code> 是从提交时刻算起，不是自然日，我按自然日写轮询任务时白等了一轮。</p>
+        <h2 id="sec-5" tabindex="-1">结论</h2>
+        <p>Batch API 的账很好算：能攒够量、不要求即时返回的推理任务，成本直接砍半，限流压力也小。但它换走的是「即时性」，你得多做状态机、通知、逐条错误处理这三件事。<strong>我的判断标准是：用户愿意等多久，就决定这批任务该走实时还是批量——技术选型之前，先看清需求里那个隐含的 SLA。</strong></p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="rag-metadata-permission-filter.html"><span>← 更新一篇</span><strong>给 NPI 工艺卡检索加权限过滤：搜到了别的项目，越权 7 次后我把 post-filter 换成 pre-filter</strong></a><a class="post-nav-item" href="rag-chunking-strategy.html"><span>更旧一篇 →</span><strong>给 file-manager 重做 RAG 分块：一张 14 行工艺表被腰斩，改父子块后完整答案命中率 61% → 88%</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/batch-api-offline-inference.html#sec-0" data-toc="sec-0">为什么这批任务适合批量</a></li><li><a href="posts/batch-api-offline-inference.html#sec-1" data-toc="sec-1">第一版 JSONL：400 报错与 request_id 映射</a></li><li><a href="posts/batch-api-offline-inference.html#sec-2" data-toc="sec-2">部分失败：批次 completed 不等于全部成功</a></li><li><a href="posts/batch-api-offline-inference.html#sec-3" data-toc="sec-3">24 小时窗口带来的产品改动</a></li><li><a href="posts/batch-api-offline-inference.html#sec-4" data-toc="sec-4">踩过的坑</a></li><li><a href="posts/batch-api-offline-inference.html#sec-5" data-toc="sec-5">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

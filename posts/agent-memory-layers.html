@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>AI 图片编辑器聊到第 40 轮就「失忆」：记忆拆成三层后，token 从 2.8 万压到 6 千 · JIE 的技术博客</title>
+  <meta name="description" content="把对话全塞进上下文，模型先报 8192 token 超限；改成滑动窗口又丢了「第一张图」。最后发现自由文本摘要会把「画笔 32px」这类关键参数抹掉，改成结构化操作日志 + 三层记忆才真正解决。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/agent-memory-layers.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="AI 图片编辑器聊到第 40 轮就「失忆」：记忆拆成三层后，token 从 2.8 万压到 6 千 · JIE 的技术博客" />
+  <meta property="og:description" content="把对话全塞进上下文，模型先报 8192 token 超限；改成滑动窗口又丢了「第一张图」。最后发现自由文本摘要会把「画笔 32px」这类关键参数抹掉，改成结构化操作日志 + 三层记忆才真正解决。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/agent-memory-layers.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>AI 图片编辑器聊到第 40 轮就「失忆」：记忆拆成三层后，token 从 2.8 万压到 6 千</h1><div class="article-meta"><time datetime="2026-11-25">2026年11月25日</time><span>·</span><span>约 9 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=Agent">#Agent</a><a class="tag" href="tags.html?tag=%E5%AE%9E%E8%B7%B5">#实践</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/agent-memory-layers.html#sec-0" data-toc="sec-0">先试滑动窗口：省了 token，丢了历史</a></li><li><a href="posts/agent-memory-layers.html#sec-1" data-toc="sec-1">再试全量摘要：参数被「总结」没了</a></li><li><a href="posts/agent-memory-layers.html#sec-2" data-toc="sec-2">三层记忆：工作、情节、语义</a></li><li><a href="posts/agent-memory-layers.html#sec-3" data-toc="sec-3">踩过的坑：时间近不等于相关</a></li><li><a href="posts/agent-memory-layers.html#sec-4" data-toc="sec-4">结论</a></li></ul></details><div class="article-body">
+        <p>我在做的 AI 图片编辑器有个多轮编辑场景：用户先说「把这只猫的亮度调高 20」，再说「背景换成蓝色」，最后来一句「把刚才那只猫再调亮一点」。前两轮没问题，到第 40 轮左右，模型开始把「刚才那只猫」认成另一张图，甚至报出 <code>This model's maximum context length is 8192 tokens. However, you requested 28431 tokens</code>。这一篇记录我怎么把「记忆」这件事拆开处理，把每轮请求 token 从 2.8 万压到 6 千，指代消解准确率从 61% 提到 89%。</p>
+        <h2 id="sec-0" tabindex="-1">先试滑动窗口：省了 token，丢了历史</h2>
+        <p>最直觉的做法是只保留最近 N 轮对话。我设成最近 6 轮，token 稳稳落在预算内，但用户一句「把第一张图恢复原样」直接把模型问住了——第一张图在 30 轮之前，早被窗口切掉。我试过把 N 提到 20，token 又回到 1.9 万，而且中间那些轮次里夹着大量「嗯」「再亮一点」的无效上下文，模型反而更容易被干扰。滑动窗口解决的是长度问题，不是记忆问题。</p>
+        <h2 id="sec-1" tabindex="-1">再试全量摘要：参数被「总结」没了</h2>
+        <p>第二版我让模型把历史对话压缩成一段摘要，每轮带上去。token 是省下来了，但出现了一个反直觉的坑：<strong>摘要天然会抹掉精确参数</strong>。原始对话里的「画笔大小 32px、坐标 (412, 287)」被总结成「用户调整了画笔」，后面用户说「把刚才那笔再放大一点」，模型已经不知道「刚才那笔」是 32px 还是 12px，只能瞎猜。我做过一次统计：摘要版保留了 71% 的编辑意图，却只保留了 23% 的具体参数。这让我意识到，编辑类 Agent 的记忆不能是自然语言，得是结构化记录。</p>
+        <pre><code>// 结构化操作日志：参数原样保留，不经过 LLM 摘要
+{
+  "turn": 17,
+  "intent": "brightness",
+  "target": "img_03_cat.png",
+  "params": { "delta": 20, "brush_px": 32, "point": [412, 287] },
+  "tool": "adjust_brightness",
+  "ts": "2026-11-25T09:12:44+08:00"
+}</code></pre>
+        <h2 id="sec-2" tabindex="-1">三层记忆：工作、情节、语义</h2>
+        <p>最终方案是三层。第一层<strong>工作记忆</strong>：最近 3 轮原样保留，保证当前对话的自然衔接。第二层<strong>情节记忆</strong>：结构化的操作日志，每轮工具调用把目标文件、参数、时间戳记下来，不做摘要、原样存 SQLite。第三层<strong>语义记忆</strong>：把每轮的用户原话做 embedding，用户提到「刚才那只猫」时先检索最相关的历史轮次，把对应操作日志捞回来。三层拼起来送进模型：约 6 千 token，其中工作记忆 1.2 千、相关操作日志 2.8 千、图片元数据 2 千。</p>
+        <pre><code>def build_context(user_msg, session):
+    ctx  = session.recent_turns(3)                  # 工作记忆：原样
+    hits = session.semantic_search(user_msg, k=4)   # 语义记忆：检索指代
+    ops  = [session.op_log[h.turn] for h in hits]   # 情节记忆：结构化参数
+    return render(ctx, ops, session.image_meta())</code></pre>
+        <h2 id="sec-3" tabindex="-1">踩过的坑：时间近不等于相关</h2>
+        <p>语义检索第一版我只按余弦相似度排序，结果用户说「把第二张图的猫调亮」时，检索回来的全是最近几轮「猫」的对话，而不是第 2 张图那条。修法是把时间戳和当前图片 ID 作为重排信号：<code>score = 0.7 * cosine + 0.2 * recency + 0.1 * same_image</code>。加上这个后，指代消解准确率从 61% 提到 89%。剩下的 11% 主要是用户用了全新说法指代旧图（比如把「那只猫」说成「上次那个毛茸茸的」），这个我暂时没解，只能让模型反问确认。</p>
+        <h2 id="sec-4" tabindex="-1">结论</h2>
+        <p>Agent 的「记忆」不是一个上下文窗口能解决的：长度要靠分层压缩，指代要靠检索，精确参数要靠结构化存储。最关键的反直觉结论是——<strong>对编辑类任务，摘要是有损的，宁可存结构化日志也别存自然语言总结</strong>。现在我把操作日志直接存进 SQLite，和图片版本一一对应，顺手把「撤销到第 N 步」这个功能也做了出来：它本来就是记忆系统的副产品。</p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="vector-db-hnsw-tuning.html"><span>← 更新一篇</span><strong>给 file-manager 挑向量库：HNSW 的 M 从 16 调到 48，召回率 0.83→0.97，内存也翻了一倍</strong></a><a class="post-nav-item" href="summarization-map-reduce.html"><span>更旧一篇 →</span><strong>180 份日报汇总成一页月报：refine 跑了 9 分钟，层级 map-reduce 只要 63 秒</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/agent-memory-layers.html#sec-0" data-toc="sec-0">先试滑动窗口：省了 token，丢了历史</a></li><li><a href="posts/agent-memory-layers.html#sec-1" data-toc="sec-1">再试全量摘要：参数被「总结」没了</a></li><li><a href="posts/agent-memory-layers.html#sec-2" data-toc="sec-2">三层记忆：工作、情节、语义</a></li><li><a href="posts/agent-memory-layers.html#sec-3" data-toc="sec-3">踩过的坑：时间近不等于相关</a></li><li><a href="posts/agent-memory-layers.html#sec-4" data-toc="sec-4">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

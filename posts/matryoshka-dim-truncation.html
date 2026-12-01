@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>把 Embedding 从 1024 维砍到 256 维：file-manager 索引体积降 73%，代价是召回掉了 3 个点 · JIE 的技术博客</title>
+  <meta name="description" content="以为维度越高越好，直到 40 万块的向量库把内存吃满。换成支持 Matryoshka 的模型截断到 256 维，存储直接降七成——但截断后忘了重新归一化，召回率一夜从 0.94 掉到 0.71。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/matryoshka-dim-truncation.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="把 Embedding 从 1024 维砍到 256 维：file-manager 索引体积降 73%，代价是召回掉了 3 个点 · JIE 的技术博客" />
+  <meta property="og:description" content="以为维度越高越好，直到 40 万块的向量库把内存吃满。换成支持 Matryoshka 的模型截断到 256 维，存储直接降七成——但截断后忘了重新归一化，召回率一夜从 0.94 掉到 0.71。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/matryoshka-dim-truncation.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>把 Embedding 从 1024 维砍到 256 维：file-manager 索引体积降 73%，代价是召回掉了 3 个点</h1><div class="article-meta"><time datetime="2026-11-30">2026年11月30日</time><span>·</span><span>约 10 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=%E5%90%91%E9%87%8F%E6%A3%80%E7%B4%A2">#向量检索</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/matryoshka-dim-truncation.html#sec-0" data-toc="sec-0">先算清账：维度到底占了多少</a></li><li><a href="posts/matryoshka-dim-truncation.html#sec-1" data-toc="sec-1">翻车：截断之后忘了重新归一化</a></li><li><a href="posts/matryoshka-dim-truncation.html#sec-2" data-toc="sec-2">维度扫描与报错处理</a></li><li><a href="posts/matryoshka-dim-truncation.html#sec-3" data-toc="sec-3">结论</a></li></ul></details><div class="article-body">
+        <p>file-manager 的向量库涨到 40 万个块之后，我开始遇到内存告警：1024 维 float32 向量，单份 4KB，40 万份就是 1.6GB，加上索引结构常驻内存直接逼近机器的可用上限。我一度以为必须换机器或者降库容量，直到翻到 Matryoshka 表征学习（MRL）这篇工作——同一个模型输出的向量，只取前 256 维依然带着足够区分度，存储和计算能直接砍掉四分之三。这篇记下我把索引从 1024 维砍到 256 维的全过程，以及那个让我召回率一夜从 0.94 掉到 0.71 的低级失误。</p>
+        <h2 id="sec-0" tabindex="-1">先算清账：维度到底占了多少</h2>
+        <p>我用的 embedding 模型原生输出 1024 维，支持 Matryoshka 训练，意味着前面的维度是「主成分」，截断后仍然可用。40 万块按维度算：1024 维 × 4 字节 = 4096 字节/块，合计约 1.64GB；512 维降到 820MB；256 维降到 410MB；128 维只要 205MB。省下的不只是内存，还有相似度计算的算力——检索时比较的浮点对数量随维度线性下降。看起来截得越狠越赚，但召回率要实测。</p>
+        <h2 id="sec-1" tabindex="-1">翻车：截断之后忘了重新归一化</h2>
+        <p>第一版我直接在写入前切片：<code>vec[:256]</code>，索引重建后跑评测，Recall@10 从 0.94 崩到 0.71。我查了半天以为是维度信息损失太大，差点放弃方案。真正的 bug 是：原向量是 L2 归一化过的（模长 1），截断到 256 维后模长不再是 1，余弦相似度如果不重新归一化，实际算出来的是缩放过的点积，长向量被系统性高估，排序全乱了。修法只有一步——截断后重新归一化。</p>
+        <pre><code>import numpy as np
+
+def truncate_and_normalize(vec, dim=256):
+    """Matryoshka 截断：取前 dim 维后必须重新 L2 归一化。"""
+    v = np.asarray(vec[:dim], dtype=np.float32)
+    norm = np.linalg.norm(v)
+    if norm == 0:
+        return v
+    return v / norm
+
+# 写入向量库和查询向量必须用同一个函数
+doc_vec = truncate_and_normalize(model.encode(text), 256)
+query_vec = truncate_and_normalize(model.encode(query), 256)</code></pre>
+        <h2 id="sec-2" tabindex="-1">维度扫描与报错处理</h2>
+        <p>修好归一化后我做了完整的维度扫描：128 维 Recall@10=0.88、索引 205MB；256 维 0.91、410MB；512 维 0.93、820MB；1024 维 0.94、1.64GB。256 维是性价比拐点——只掉 3 个点，存储和算力省四分之三。另外踩到一个维度不匹配的坑：写入用 256 维、查询忘了改，Chroma 直接抛 <code>InvalidDimensionException: Collection expects 256 dims but got 1024</code>；换成 pgvector 则是 <code>vector dimension mismatch</code>。这类报错很友好，一眼能定位，但一定要在代码里把维度写成同一个常量，别两处硬编码。</p>
+        <h2 id="sec-3" tabindex="-1">结论</h2>
+        <p>Matryoshka 截断是「用一点召回换一大截资源」的实用杠杆，尤其适合内存吃紧的自托管向量库。这次最大的教训不是技术本身，而是我差点把一个归一化 bug 误判成「维度信息不够」——如果当时直接下结论说截断不可用，就会错失一个省 1.2GB 的方案。排查顺序应该是先验证向量模长和相似度定义，再谈信息损失。凡是对向量做了切片、加法、量化这类操作，第一件事就是重新归一化并复跑评测。</p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="lost-in-the-middle-context.html"><span>← 更新一篇</span><strong>把 12 份工艺卡塞进上下文后，模型只答首尾两份：中间遗忘害我返工一整晚</strong></a><a class="post-nav-item" href="rag-metadata-permission-filter.html"><span>更旧一篇 →</span><strong>给 NPI 工艺卡检索加权限过滤：搜到了别的项目，越权 7 次后我把 post-filter 换成 pre-filter</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/matryoshka-dim-truncation.html#sec-0" data-toc="sec-0">先算清账：维度到底占了多少</a></li><li><a href="posts/matryoshka-dim-truncation.html#sec-1" data-toc="sec-1">翻车：截断之后忘了重新归一化</a></li><li><a href="posts/matryoshka-dim-truncation.html#sec-2" data-toc="sec-2">维度扫描与报错处理</a></li><li><a href="posts/matryoshka-dim-truncation.html#sec-3" data-toc="sec-3">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

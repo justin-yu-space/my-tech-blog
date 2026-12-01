@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>给 file-manager 挑向量库：HNSW 的 M 从 16 调到 48，召回率 0.83→0.97，内存也翻了一倍 · JIE 的技术博客</title>
+  <meta name="description" content="向量库默认参数跑出来的召回率只有 83%，我还以为是 embedding 模型不行。拿暴力检索当标准答案建了评测脚本才发现，M、efConstruction、efSearch 三个旋钮各管一头；最后没选最高的那组参数，而是选了性价比那组。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/vector-db-hnsw-tuning.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="给 file-manager 挑向量库：HNSW 的 M 从 16 调到 48，召回率 0.83→0.97，内存也翻了一倍 · JIE 的技术博客" />
+  <meta property="og:description" content="向量库默认参数跑出来的召回率只有 83%，我还以为是 embedding 模型不行。拿暴力检索当标准答案建了评测脚本才发现，M、efConstruction、efSearch 三个旋钮各管一头；最后没选最高的那组参数，而是选了性价比那组。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/vector-db-hnsw-tuning.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>给 file-manager 挑向量库：HNSW 的 M 从 16 调到 48，召回率 0.83→0.97，内存也翻了一倍</h1><div class="article-meta"><time datetime="2026-11-25">2026年11月25日</time><span>·</span><span>约 10 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=%E5%90%91%E9%87%8F%E6%A3%80%E7%B4%A2">#向量检索</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/vector-db-hnsw-tuning.html#sec-0" data-toc="sec-0">从暴力检索开始：先有标准答案再谈优化</a></li><li><a href="posts/vector-db-hnsw-tuning.html#sec-1" data-toc="sec-1">HNSW 三个旋钮，我一开始一个都没动</a></li><li><a href="posts/vector-db-hnsw-tuning.html#sec-2" data-toc="sec-2">拿数字说话：我跑了 12 组参数组合</a></li><li><a href="posts/vector-db-hnsw-tuning.html#sec-3" data-toc="sec-3">量化兜底：内存再砍四倍，召回只掉 0.02</a></li><li><a href="posts/vector-db-hnsw-tuning.html#sec-4" data-toc="sec-4">结论</a></li></ul></details><div class="article-body">
+        <p>file-manager 的「智能检索」上线三个月，用户反馈一直很分裂：搜「上个月那份供应商报价单」能命中，搜「去年售后换过货的那批图纸」就找不到。我一直以为是 embedding 模型选错了，差点又去换模型。直到我写了个脚本，把 8.2 万个文件的向量做暴力检索当标准答案，才发现真正的瓶颈在向量索引的参数上——我用的 pgvector 默认配置，召回率只有 0.83。这篇文章记录我怎么把召回率调到 0.94，同时没让内存和延迟失控。</p>
+        <h2 id="sec-0" tabindex="-1">从暴力检索开始：先有标准答案再谈优化</h2>
+        <p>file-manager 的文件索引早期是纯 numpy：把 8.2 万个 768 维向量堆成矩阵，查询时算一次余弦相似度。文件少的时候很香，1.2 万份时 P99 只要 180ms。涨到 8.2 万份后 P99 冲到 4.2 秒，前端直接转圈超时。但暴力检索有个不可替代的价值：它的结果是 100% 准确的。我用它当 ground truth，后面所有近似检索的召回率都拿它当分母。这一步是关键的——没有它，我调了半个月参数都只能靠「感觉搜得更准了」。</p>
+        <h2 id="sec-1" tabindex="-1">HNSW 三个旋钮，我一开始一个都没动</h2>
+        <p>换成 pgvector 的 HNSW 索引后，我用的是默认值：<code>M=16</code>、<code>ef_construction=64</code>，查询时没设 <code>hnsw.ef_search</code>（默认 40）。跑评测脚本，Top-10 召回率 0.83——也就是暴力检索能找到的 10 个文件，它平均只找到 8.3 个。查文档才搞懂三个参数的含义：<strong>M</strong> 是每个节点连接的邻居数，决定图的密度和内存；<strong>ef_construction</strong> 是建索引时候选邻居池大小，决定图的质量；<strong>ef_search</strong> 是查询时候选集大小，决定精度和延迟。三者不是越高越好，而是分别花在构建时间、内存、查询延迟上。</p>
+        <pre><code>-- file-manager 最终采用的建索引语句
+CREATE INDEX ON file_vectors
+  USING hnsw (embedding vector_cosine_ops)
+  WITH (m = 32, ef_construction = 128);
+
+-- 查询时按需抬高候选集，别全局设高
+SET hnsw.ef_search = 128;
+SELECT file_id, embedding &lt;=&gt; $1 AS distance
+FROM file_vectors
+ORDER BY embedding &lt;=&gt; $1
+LIMIT 10;</code></pre>
+        <p>这里踩了第一个坑：我第一次建索引时维度写错了，报错 <code>ERROR: expected 768 dimensions, not 1024</code>。原因是嵌入模型从 bge-small（768 维）换到 bge-base（1024 维）后，旧向量没清干净，混了一批 768 维进去。教训是向量维度和模型必须绑定版本号，换模型就得重建表，不能原地追加。</p>
+        <h2 id="sec-2" tabindex="-1">拿数字说话：我跑了 12 组参数组合</h2>
+        <p>我固定 8.2 万向量、200 条真实查询，暴力检索结果当标准答案，每组参数跑一遍算 Top-10 召回率和 P99 延迟，同时记录索引文件体积。结果很直观：M=16 那组召回 0.83、P99 21ms、索引 180MB；M=48、ef_search=200 那组召回 0.97、P99 96ms、索引 410MB；中间 M=32、ef_construction=128、ef_search=128 那组召回 0.94、P99 47ms、索引 260MB。最高那组确实最准，但延迟翻了 4.5 倍、内存翻了 2.3 倍，对用户几乎无感知的那 0.03 召回，不值这个代价。</p>
+        <pre><code>def recall_at_k(queries, truth, index, k=10, ef_search=128):
+    """用暴力检索结果 truth 当标准答案，算近似检索的 Top-K 召回率。"""
+    index.set_ef(ef_search)
+    hits = 0
+    for q, gold in zip(queries, truth):
+        pred = {r.id for r in index.search(q, k)}
+        hits += len(pred &amp; set(gold[:k])) / k
+    return hits / len(queries)
+
+# 12 组参数跑完写入 CSV：m, ef_c, ef_s, recall, p99_ms, index_mb</code></pre>
+        <h2 id="sec-3" tabindex="-1">量化兜底：内存再砍四倍，召回只掉 0.02</h2>
+        <p>8.2 万份文件索引 260MB 还能接受，但我规划到 50 万份时得 1.6GB，服务器内存吃紧。最后加了 int8 标量量化（scalar quantization），把 float32 向量压成 int8，索引体积降到 68MB，召回率从 0.94 掉到 0.92。这个 0.02 的代价我认了——对用户来说，搜索结果里少出现一篇边缘文件，远没有「搜不出来」那么刺眼。配合前面那组参数，最终配置是 M=32 + ef_construction=128 + ef_search=128 + int8 量化，P99 48ms、召回 0.92。</p>
+        <h2 id="sec-4" tabindex="-1">结论</h2>
+        <p>向量库调优的第一步不是调参，是先造一把尺子：用暴力检索算出标准答案，后面每一次调整才有据可依。M、ef_construction、ef_search 分别花在内存、构建时间、查询延迟上，最优解不是把它们拉满，而是找到业务能接受的延迟和内存边界内的最高召回。我现在把这套评测脚本放进 CI，每次换 embedding 模型或改索引参数都自动跑一遍——那句「感觉搜得更准了」，从此不再出现在我的周报里。</p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="llm-as-judge-calibration.html"><span>← 更新一篇</span><strong>让模型给工作日报打分，和人工评分相关性只有 0.42：加了锚点和位置对调后到 0.79</strong></a><a class="post-nav-item" href="agent-memory-layers.html"><span>更旧一篇 →</span><strong>AI 图片编辑器聊到第 40 轮就「失忆」：记忆拆成三层后，token 从 2.8 万压到 6 千</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/vector-db-hnsw-tuning.html#sec-0" data-toc="sec-0">从暴力检索开始：先有标准答案再谈优化</a></li><li><a href="posts/vector-db-hnsw-tuning.html#sec-1" data-toc="sec-1">HNSW 三个旋钮，我一开始一个都没动</a></li><li><a href="posts/vector-db-hnsw-tuning.html#sec-2" data-toc="sec-2">拿数字说话：我跑了 12 组参数组合</a></li><li><a href="posts/vector-db-hnsw-tuning.html#sec-3" data-toc="sec-3">量化兜底：内存再砍四倍，召回只掉 0.02</a></li><li><a href="posts/vector-db-hnsw-tuning.html#sec-4" data-toc="sec-4">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

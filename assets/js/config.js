@@ -39,6 +39,831 @@ window.SITE = {
   /* ---- 文章数据 ---- */
   posts: [
     {
+      slug: "hybrid-search-bm25-rrf",
+      category: "技术分享",
+      tags: ["AI", "混合检索", "学习笔记"],
+      date: "2026-12-01",
+      title: "给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大",
+      excerpt: "纯向量检索把「X374X」这种编号揉成了语义，怎么搜都搜不准；纯 BM25 又看不懂「上次那个淬火工艺文件」。两路召回都对，但把分数直接相加是一个价值 2000 字的坑。",
+      reading: 11,
+      content: `
+        <p>file-manager 的全局检索一直有个说不清的别扭：搜「淬火工艺卡」这类自然语言描述，向量检索很准；但用户真正在用的搜索词，一半以上是「X374X」「NPI-2024-087」这种编号和精确文件名，这时候向量检索就像近视眼——它把编号当成普通 token 揉进语义空间，返回一堆「看起来相关」的文件，真正那份却排在第 8 位。我统计了 300 条真实查询日志，纯向量检索的 Recall@5 只有 0.72，纯 BM25 在这些编号查询上能到 0.9，但换成语义查询又掉到 0.61。结论很直白：不是换模型能解决的，得两路一起上。</p>
+        <h2>第一版：把两路分数加权相加，结果 BM25 一家独大</h2>
+        <p>我最自然的想法是各取 0.5 权重相加。BM25 分数轻易到 8 到 20，cosine 相似度挤在 0.7 到 0.95，量级差了一个数量级——加权相加的结果几乎等于只看 BM25，语义那一路形同虚设。实测混合后的 Recall@5 是 0.73，比纯 BM25 还低。这个坑的根源不是权重没调好，而是两路分数根本不在同一个尺度上，调权重只是治标。</p>
+        <h2>改用 RRF：只看排名，不看分数</h2>
+        <p>RRF（Reciprocal Rank Fusion）绕开了尺度问题：它把每路结果的排名取倒数相加，分数多少完全不重要。我用的公式是 <code>score(d) = sum(1 / (k + rank_i(d)))</code>。k 是平滑常数，越大越重视长尾、越小越只看头部。我扫了 k=5、20、60 三档，k=60 时 MRR 只有 0.63，因为第 10 名和第 1 名被拉得太近；k=20 时 MRR 到 0.79，成了最终选择。</p>
+        <pre><code>def rrf_fuse(bm25_hits, vec_hits, k=20):
+    """两路召回按排名融合，与分数尺度无关。"""
+    scores = {}
+    for rank, doc_id in enumerate(bm25_hits, start=1):
+        scores[doc_id] = scores.get(doc_id, 0) + 1.0 / (k + rank)
+    for rank, doc_id in enumerate(vec_hits, start=1):
+        scores[doc_id] = scores.get(doc_id, 0) + 1.0 / (k + rank)
+    return sorted(scores, key=scores.get, reverse=True)</code></pre>
+        <h2>第二个坑：中文分词让 BM25 整路归零</h2>
+        <p>换上 RRF 后 BM25 那一路却经常返回空。查下来是分词：检索引擎默认按空格切词，「淬火工艺卡」被当成一整个 token，而库里文件名是「X374X_淬火_工艺卡_v3.pdf」，两边对不上。接上 jieba 的 <code>cut_for_search</code> 模式后召回恢复正常。还有一个反直觉的点：编号「X374X」必须作为一个整体 token 保留，不能切开，所以我在分词器里加了一条正则白名单，形如 <code>[A-Z]+[0-9]+</code> 的编号原样保留。这一条让编号查询的 Recall@5 又涨了 5 个点。</p>
+        <h2>结果和代价</h2>
+        <p>最终混合检索在 300 条标注查询上 Recall@5 到 0.86、MRR 0.79，比两路各自最好的 0.72 高出一截。代价是延迟：单路 180 毫秒变双路并发 240 毫秒，加 RRF 融合后 260 毫秒。我试过两路串行，延迟直接翻倍到 420 毫秒，改成并发后才压住。索引体积也涨了——同一批 40 万块文本同时建 BM25 倒排和向量索引，磁盘多了 1.8 GB。</p>
+        <h2>结论</h2>
+        <p>混合检索的价值不在于「两个模型比一个准」，而在于两路召回的误差是互补的：向量擅长语义、BM25 擅长字面编号，融合后互相兜底。真正的技术要点只有两条：别把不同尺度的分数相加，用 RRF 这种基于排名的方法；中文场景一定要单独处理分词和编号白名单，否则 BM25 那一路会静默失效。下次遇到「检索不准」，我会先看两路各自的召回，再决定是提模型还是补融合——大多数时候问题出在融合策略，不在模型。</p>
+      `
+    },
+    {
+      slug: "self-consistency-vote",
+      category: "技术分享",
+      tags: ["AI", "自洽性投票", "学习笔记"],
+      date: "2026-12-01",
+      title: "硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱",
+      excerpt: "同一个硬度值，temperature=0 连跑 6 次有 2 次选错换算表。我原以为调低温度就够了，结果发现确定性和正确性根本不是一回事——真正的解法是故意让它随机，再投票。",
+      reading: 9,
+      content: `
+        <p>Excel 硬度换算工具的 AI 助手负责一件很窄的事：用户丢进来一个「HB 值 241」，它判断该查非合金钢表还是工模具钢表。听起来简单，但边界值上老是翻车。我抽了 200 条边界样本，单次调用（temperature=0）的准确率只有 78%，而且错得很有规律——同一个输入，隔几分钟重跑有时就对了。这不是随机噪声，是模型在边界上的概率分布本来就很平，确定性的解码只是把某一个偶然的 argmax 固定了下来。这篇记下我用自洽性投票（self-consistency）把准确率拉到 89% 的过程，以及三个让我多花一天的实验。</p>
+        <h2>为什么 temperature=0 反而是坑</h2>
+        <p>第一反应是把 temperature 压到 0，觉得「确定性 = 稳定 = 正确」。跑完 6 次一模一样的结果中有 2 次是错的——确定性只是把错误固定下来。正确做法是反过来：把 temperature 提到 0.7，让模型对同一道题采样 5 次，看哪张表得票最多。边界值上，5 次里有 3 次落在正确表上，多数投票就把它捞回来了。这里的关键认知是：确定性保证的是可复现，不是正确；当模型自己都不确定时，多采几次、看分布，比锁定一次输出可靠。</p>
+        <h2>踩坑一：平局怎么破</h2>
+        <p>5 次采样经常出现 2:2:1 的平局，简单多数会随机挑一张表。我试了两个办法：一是用每个 answer 的平均 logprob 加权，二是固定优先规则（偏向更保守的非合金钢表）。加权投票把准确率又提了 3 个点，但要注意 logprob 在不同 token 长度上不可比——短答案天然概率高，所以要在 token 数上做长度归一。这个细节让我 debug 了大半天，因为不归一时模型几乎永远选最短的那张表名。</p>
+        <pre><code>def self_consistent_answer(question, n=5, temperature=0.7):
+    from collections import defaultdict
+    votes = defaultdict(float)
+    for _ in range(n):
+        r = call_llm(
+            prompt=question,
+            temperature=temperature,
+            top_p=0.95,
+            logprobs=True,
+        )
+        ans = r["text"].strip()
+        # logprob 按 token 数归一，避免短答案天然占优
+        votes[ans] += r["avg_logprob"] / max(1, r["token_count"])
+    return max(votes, key=votes.get)</code></pre>
+        <h2>踩坑二：投票会放大系统性偏差</h2>
+        <p>最危险的坑是：如果 prompt 本身有偏见，5 次采样会一起错，投票反而让模型「更自信地错」。我把「HB 241」的提示写成「这是常见的非合金钢」，结果 5 次里有 4 次选非合金钢表——投票把一句诱导放大成了压倒性多数。解法是让 5 次采样用不同措辞的 prompt（同义改写问题、交换选项顺序），把系统性偏差打散。加上这一步后，被放大的错误从 11 条降到 3 条。</p>
+        <h2>踩坑三：5 倍请求触发限流</h2>
+        <p>采样数从 1 变 5，请求量翻 5 倍，很快就撞上网关的 <code>429 Too Many Requests</code>。我加了指数退避（初始 200 毫秒、最多 4 次重试），但更重要的是加上分级：先跑 1 次，如果平均 logprob 高于 -0.25 就直接返回，只有低置信度那部分才展开 5 次采样。这样 200 条里只有 63 条走到 5 次，成本只涨 2.6 倍而不是 5 倍，准确率保住 89%。</p>
+        <h2>结论</h2>
+        <p>自洽性投票的本质是用推理时的额外算力换准确率，它和微调、换模型是两条完全不同的路。我的落地原则是：只在边界样本上用，中文场景注意 logprob 的长度归一，5 次 prompt 必须做差异化改写以避免偏差被放大，并配一个置信度分级来控制成本。它救不了 prompt 本身写错的情况——那属于另一个问题。但当你发现「同一题多跑几次答案不一样」时，别急着调 temperature 到 0，那只是在掩盖模型的犹豫；把犹豫采样出来、让它投票，才是更诚实的做法。</p>
+      `
+    },
+    {
+      slug: "reasoning-model-tradeoff",
+      category: "技术分享",
+      tags: ["AI", "推理模型", "学习笔记"],
+      date: "2026-11-30",
+      title: "给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒",
+      excerpt: "推理模型不是万能升级。同样的工艺卡冲突判断题，普通模型 1.2 秒给出 71%，推理模型想 8.4 秒给到 88%——但把它用在发票字段抽取上，准确率反而掉了 6 个点。",
+      reading: 10,
+      content: `
+        <p>看到推理模型在数学题上的表现，我第一反应是把它整个换进 NPI 工艺问答链路，以为准确率会白捡一截。结果一周跑下来，结论比我预想的复杂得多：在「两份工艺卡的淬火温度对不上，该信哪份」这类需要多步权衡的题上，它确实把准确率从 71% 拉到 88%；但换到「从 PDF 发票里抽 8 个字段」这种纯抽取任务，准确率反而从 96% 掉到 90%，延迟还翻了 7 倍。这篇记下我做的那组对照实验、踩过的三个坑，以及最后落地的分流式路由。</p>
+        <h2>先分清楚哪些题值得「想」</h2>
+        <p>我没有凭感觉换模型，而是把手头的任务分成两类跑对照。第一类是判断/推理题：工艺卡冲突取舍、硬度换算的边界判定、日报内容是否达标。第二类是确定性抽取题：发票字段抽取、文件自动归类、embedding 前的文本清洗。每类各 200 条标注样本，temperature 设 0，普通模型和推理模型各跑一遍，其余参数不动。结论很清楚：推理题上推理模型平均 +17 个点；抽取题上它 -6 个点，且 p95 延迟从 1.2 秒涨到 8.4 秒。原因不难懂——抽取题的答案已经在文本表面，多想的那些 token 只是在给幻觉制造机会。</p>
+        <h2>三个坑：预算、超时、成本</h2>
+        <p>第一个坑是思考预算被截断。推理模型有个 <code>max_tokens</code> 之外的「推理预算」参数，我一开始按普通模型的经验设成 1024，结果复杂题的推理链没走完就被打断，返回的 <code>finish_reason</code> 是 <code>length</code>，答案直接缺失。提到 4096 后才稳定，但代价是 token 消耗涨了 6 倍。第二个坑是网关超时：我的 HTTP 客户端超时设的 10 秒，推理模型 p99 能到 11 秒，批量跑时频繁触发 <code>ReadTimeout</code>，被上层当成失败重试，等于把同一道题烧了两遍钱。第三个坑是成本：单条推理 8.4 秒、token 是普通模型的 6 倍，如果全量切换，月账单会从 310 元冲到 1900 元。</p>
+        <h2>落地：按任务类型分流，而不是全量替换</h2>
+        <p>最后的方案是加一层分流：先用规则和一个小模型判断任务类型，抽取类走普通模型，判断类才走推理模型，并且只对置信度低于阈值的题升级。下面是我实际用的路由骨架：</p>
+        <pre><code>def route_model(task: str, query: str, baseline_conf: float):
+    """抽取类直接走快模型；判断类低置信度才升级到推理模型。"""
+    EXTRACT_TASKS = {"invoice_fields", "classify", "clean_text"}
+    if task in EXTRACT_TASKS or baseline_conf &gt;= 0.85:
+        return call_llm(model="gpt-4o-mini", temperature=0, max_tokens=512)
+    return call_llm(
+        model="reasoning-model",
+        reasoning_budget=4096,
+        timeout=30,          # 网关超时必须大于推理 p99
+        max_tokens=1024,
+    )</code></pre>
+        <p>分流后整体准确率回到 86%，接近全量推理的 88%，但月账单压到 520 元，p95 延迟 2.1 秒。这个折中比「全量升级」实用得多。</p>
+        <h2>结论</h2>
+        <p>推理模型是一次昂贵的升级，不是免费的准确率。它值不值，取决于题目是否真的需要多步推理：需要权衡的判断题能吃到 +17 个点，答案就在文本表面的抽取题反而不升反降。我的落地原则是三条：按任务类型分流、只对低置信度样本升级、把超时和预算按推理模型的真实分位数重设。别把推理模型当默认选项——先拿 200 条标注样本跑一遍对照，再决定它该出现在链路的哪一段。</p>
+      `
+    },
+    {
+      slug: "abstention-gate-hallucination",
+      category: "技术分享",
+      tags: ["AI", "幻觉抑制", "学习笔记"],
+      date: "2026-11-30",
+      title: "检索不到时它编了一个淬火温度：给 NPI 问答加拒答门控，幻觉 18% → 2%",
+      excerpt: "让模型「不确定就说不知道」根本没用，它照样编得一本正经。真正起作用的是在答案生成前加一道基于检索相似度 + logprob 的门槛：该拒的拒掉，同时别把 9% 本来能答的题也误杀。",
+      reading: 9,
+      content: `
+        <p>给 NPI 工艺问答做引用溯源之后，我最担心的事还是发生了：测试同事问了一句「X374X 制动盘的回火保温时间」，向量库里根本没有这条记录，模型却给出「保温 90 分钟」这样精确的答案，还配了个看起来很像引用的来源编号。这种幻觉比答不出来危险得多——现场工程师可能真按这个数字去排产。这篇记下我怎么加了一道拒答门控，把幻觉率从 18% 压到 2%，以及中间那个「拒答过头」的坑。</p>
+        <h2>第一版：靠 Prompt 要求「不确定就说不知道」</h2>
+        <p>最直觉的做法是在系统提示里加一句「如果资料不足请回答不知道」。我跑了 200 条测试，其中 60 条是知识库里确实没有答案的问题。结果模型只有 11 条老老实实说了不知道，剩下 49 条照样编。原因很简单：生成式模型天然倾向于给出流畅的答案，一句提示词压不住这种倾向，尤其在检索结果里有一堆「看起来相关其实无关」的片段时，它会挑一个最像的开始编。</p>
+        <h2>第二版：检索相似度门槛，但误杀严重</h2>
+        <p>我改成在生成前判断：取检索结果里最高余弦相似度 <code>s_max</code>，低于阈值直接拒答。阈值定 0.75 时，幻觉率降到 5%，但「过度拒答」飙升到 21%——很多 paraphrase 得比较远、其实答案就在库里的问题被误杀。我把阈值降到 0.65，过度拒答回落到 12%，幻觉又反弹到 11%。单靠一个相似度分数，两个指标像跷跷板，压不下去。</p>
+        <h2>第三版：相似度 + logprob 双门槛</h2>
+        <p>转机来自一个观察：模型编答案时，它对生成内容的 logprob 明显偏低——虽然措辞很确定，但底层概率分布很平。于是我把两个信号结合：先算检索最大相似度，再让模型对「能否回答」做一次带 logprob 的二分类判断，用 <code>logprobs</code> 拿到 yes token 的概率作为置信度。两个信号都过了才放行生成。核心逻辑如下：</p>
+        <pre><code>import math
+
+def should_answer(s_max, yes_logprob, s_th=0.62, conf_th=0.55):
+    """双门槛：检索相似度和模型自报置信度必须同时过线。"""
+    confidence = math.exp(yes_logprob)  # logprob → 概率
+    return s_max &gt;= s_th and confidence &gt;= conf_th
+
+# 判定提示词只要一个 yes/no，便于取 logprob：
+# "仅依据给定片段，能否回答该问题？只输出 yes 或 no"
+resp = client.chat.completions.create(
+    model="gpt-4o-mini",
+    logprobs=True, top_logprobs=5, temperature=0,
+    messages=[{"role": "user", "content": gate_prompt}],
+)
+yes_lp = next(t.logprob for t in resp.choices[0].logprobs.content[0].top_logprobs
+              if t.token.strip().lower() == "yes")</code></pre>
+        <p>调参后定在 <code>s_th=0.62</code>、<code>conf_th=0.55</code>：幻觉率降到 2%，过度拒答控制在 9%。那 9% 我转成「转人工 + 展示检索到的最相近片段」，既没编造，也没把用户直接挡在门外。</p>
+        <h2>踩过的坑</h2>
+        <p>一个坑是 yes/no 的 token 形态不固定，有时带空格、有时是「Yes」，我用 <code>t.token.strip().lower()</code> 才取到。另一个坑是 logprob 需要开 <code>logprobs=True</code> 且 <code>top_logprobs</code> 至少设 5，否则 yes 不在返回列表里会抛 <code>StopIteration</code>。还有一个反直觉的点：置信度校准要在自己的数据上做——公开经验值 0.55 在我的样本上最优，是因为我的检索库质量中等，换到干净语料上得重新画校准曲线。</p>
+        <h2>结论</h2>
+        <p>「不确定就说不知道」是一句愿望，不是一道防线。真正能抑制幻觉的是可量化的门槛：检索相似度告诉你「有没有料」，logprob 告诉你「模型自己信不信」，两者同时过线才放行。这套门控的代价是 9% 的过度拒答，我用转人工兜住了。最大的教训是——幻觉抑制不能只靠 Prompt，得把它做成一个有信号、有阈值、能在自己数据上校准的工程环节。</p>
+      `
+    },
+    {
+      slug: "lost-in-the-middle-context",
+      category: "技术分享",
+      tags: ["AI", "长上下文", "学习笔记"],
+      date: "2026-11-30",
+      title: "把 12 份工艺卡塞进上下文后，模型只答首尾两份：中间遗忘害我返工一整晚",
+      excerpt: "检索全对、rerank 也对了，答案就躺在上下文第 6 份文档里，模型却视而不见。把关键块搬到首尾，准确率从 0.62 回到 0.89——问题不在检索，在模型读长文本的位置偏好。",
+      reading: 9,
+      content: `
+        <p>给 NPI 工艺文件系统做批量工艺问答时，我遇到一个诡异的问题：检索明明召回了对的工艺卡，rerank 也把它排进了前 3，可模型就是答不出「X374X 制动盘的淬火温度」。我把日志翻出来，那段答案白纸黑字躺在第 6 份工艺卡里，上下文窗口够用，没有任何截断。最后发现问题不在检索，也不在 Prompt，而在模型读长文本时的位置偏好——这叫 Lost in the Middle（中间遗忘）。这篇记下我做的那组位置实验、踩过的三个坑，以及最后把准确率从 0.62 拉回 0.89 的重排方案。</p>
+        <h2>先复现：把同一段答案挪到不同位置</h2>
+        <p>为了确认不是检索的锅，我固定了 12 份工艺卡、每份约 800 token，总共 9600 token，把唯一包含答案的那份分别放到第 1、4、6、9、12 位，其余 11 份都是无关的相似文档。temperature 设 0，每档跑 100 道题。结果很直白：答案在第 1 位准确率 0.91，第 12 位 0.88，第 4 位 0.74，第 6 位 0.62，第 9 位 0.68。同一份材料、同一个问题、同一套参数，只是换了个位置，准确率差了 29 个百分点。模型对开头和结尾记得牢，中间那段几乎被当成背景噪声。</p>
+        <h2>踩过的坑：我一开始全往错误方向使劲</h2>
+        <p>第一反应是召回坏了，我把向量库、rerank 模型全查了一遍，指标都正常。第二反应是 Prompt 不够狠，我在系统提示里加了一句「请特别注意第 6 份工艺卡」，结果准确率反而掉到 0.58——模型开始过度关注所有带编号的内容，把无关卡片里的数字也抄了进来。第三个坑更隐蔽：我以为把上下文压短就好，于是砍掉了 6 份文档，剩 6 份时准确率确实回到 0.85，但代价是另外 6 份里可能被问到的工艺参数全部丢失。靠删文档换准确率，等于把问题转嫁给下一次提问。</p>
+        <h2>我的解法：检索后重排，把最相关的放首尾</h2>
+        <p>既然模型天然偏爱首尾，那就顺着它的偏好来。检索和 rerank 照常做，拿到排序后的块列表，不再按分数从高到低依次铺进上下文，而是把最高分放开头、次高分放结尾、中间的按分数从两端向中间交错填充。同时在每个块前加稳定的序号和来源标记，方便模型定位。</p>
+        <pre><code>def interleave_reorder(chunks, top_k=12):
+    """rerank 后的 chunks 已按相关度降序；把高相关块铺到首尾两端。"""
+    picked = chunks[:top_k]
+    left, right = [], []
+    for i, c in enumerate(picked):
+        (left if i % 2 == 0 else right).append(c)
+    # 左半正序、右半倒序 → 最高分在开头，次高分在结尾
+    ordered = left + right[::-1]
+    return [
+        "[文档 {}/{}] 来源:{} ".format(idx + 1, len(ordered), c["source"]) + c["text"]
+        for idx, c in enumerate(ordered)
+    ]</code></pre>
+        <p>重排后同一批 100 道题重跑，中间位置的准确率从 0.62 回到 0.89，整体 P95 从 0.71 升到 0.90。另外两个辅助手段也有效：一是把 12 份文档压成「首尾放全文、中间只放摘要句」的混合结构，token 从 9600 降到 6100；二是在问题末尾明确要求「只引用给定文档中出现的数值」，把幻觉编造从 7 例压到 1 例。</p>
+        <h2>结论</h2>
+        <p>Lost in the Middle 不是检索的失败，而是模型注意力的结构性偏好。我以前的排查顺序是「检索 → Prompt → 模型」，这次证明应该先做一次位置实验：把同一份答案在上下文里挪几个位置跑一遍，成本几分钟，能直接定位问题在不在检索。真正的修复不是堆更多 token，而是承认模型读长文本有偏好，主动把关键信息放到它看得见的首尾。顺带记一笔：靠删文档换准确率是最差的方案，它把风险藏到了下一次提问里。</p>
+      `
+    },
+    {
+      slug: "matryoshka-dim-truncation",
+      category: "技术分享",
+      tags: ["AI", "向量检索", "学习笔记"],
+      date: "2026-11-30",
+      title: "把 Embedding 从 1024 维砍到 256 维：file-manager 索引体积降 73%，代价是召回掉了 3 个点",
+      excerpt: "以为维度越高越好，直到 40 万块的向量库把内存吃满。换成支持 Matryoshka 的模型截断到 256 维，存储直接降七成——但截断后忘了重新归一化，召回率一夜从 0.94 掉到 0.71。",
+      reading: 10,
+      content: `
+        <p>file-manager 的向量库涨到 40 万个块之后，我开始遇到内存告警：1024 维 float32 向量，单份 4KB，40 万份就是 1.6GB，加上索引结构常驻内存直接逼近机器的可用上限。我一度以为必须换机器或者降库容量，直到翻到 Matryoshka 表征学习（MRL）这篇工作——同一个模型输出的向量，只取前 256 维依然带着足够区分度，存储和计算能直接砍掉四分之三。这篇记下我把索引从 1024 维砍到 256 维的全过程，以及那个让我召回率一夜从 0.94 掉到 0.71 的低级失误。</p>
+        <h2>先算清账：维度到底占了多少</h2>
+        <p>我用的 embedding 模型原生输出 1024 维，支持 Matryoshka 训练，意味着前面的维度是「主成分」，截断后仍然可用。40 万块按维度算：1024 维 × 4 字节 = 4096 字节/块，合计约 1.64GB；512 维降到 820MB；256 维降到 410MB；128 维只要 205MB。省下的不只是内存，还有相似度计算的算力——检索时比较的浮点对数量随维度线性下降。看起来截得越狠越赚，但召回率要实测。</p>
+        <h2>翻车：截断之后忘了重新归一化</h2>
+        <p>第一版我直接在写入前切片：<code>vec[:256]</code>，索引重建后跑评测，Recall@10 从 0.94 崩到 0.71。我查了半天以为是维度信息损失太大，差点放弃方案。真正的 bug 是：原向量是 L2 归一化过的（模长 1），截断到 256 维后模长不再是 1，余弦相似度如果不重新归一化，实际算出来的是缩放过的点积，长向量被系统性高估，排序全乱了。修法只有一步——截断后重新归一化。</p>
+        <pre><code>import numpy as np
+
+def truncate_and_normalize(vec, dim=256):
+    """Matryoshka 截断：取前 dim 维后必须重新 L2 归一化。"""
+    v = np.asarray(vec[:dim], dtype=np.float32)
+    norm = np.linalg.norm(v)
+    if norm == 0:
+        return v
+    return v / norm
+
+# 写入向量库和查询向量必须用同一个函数
+doc_vec = truncate_and_normalize(model.encode(text), 256)
+query_vec = truncate_and_normalize(model.encode(query), 256)</code></pre>
+        <h2>维度扫描与报错处理</h2>
+        <p>修好归一化后我做了完整的维度扫描：128 维 Recall@10=0.88、索引 205MB；256 维 0.91、410MB；512 维 0.93、820MB；1024 维 0.94、1.64GB。256 维是性价比拐点——只掉 3 个点，存储和算力省四分之三。另外踩到一个维度不匹配的坑：写入用 256 维、查询忘了改，Chroma 直接抛 <code>InvalidDimensionException: Collection expects 256 dims but got 1024</code>；换成 pgvector 则是 <code>vector dimension mismatch</code>。这类报错很友好，一眼能定位，但一定要在代码里把维度写成同一个常量，别两处硬编码。</p>
+        <h2>结论</h2>
+        <p>Matryoshka 截断是「用一点召回换一大截资源」的实用杠杆，尤其适合内存吃紧的自托管向量库。这次最大的教训不是技术本身，而是我差点把一个归一化 bug 误判成「维度信息不够」——如果当时直接下结论说截断不可用，就会错失一个省 1.2GB 的方案。排查顺序应该是先验证向量模长和相似度定义，再谈信息损失。凡是对向量做了切片、加法、量化这类操作，第一件事就是重新归一化并复跑评测。</p>
+      `
+    },
+    {
+      slug: "rag-metadata-permission-filter",
+      category: "技术分享",
+      tags: ["AI", "元数据过滤", "学习笔记"],
+      date: "2026-11-30",
+      title: "给 NPI 工艺卡检索加权限过滤：搜到了别的项目，越权 7 次后我把 post-filter 换成 pre-filter",
+      excerpt: "向量检索只认语义不认权限。员工用「生产模修」账号搜一句「X374X 淬火温度」，拿回来的却是另一个项目组才有权看的工艺卡；第一版在结果里过滤，Recall@5 直接从 0.85 掉到 0.31。",
+      reading: 10,
+      content: `
+        <p>给 NPI 工程文件系统的工艺卡检索做完分块、rerank、查询改写之后，Recall@5 稳定在 0.85，我以为这条线可以收工了。直到测试同事用「生产模修」账号搜了一句「X374X 制动盘淬火温度」，返回的却是另一个项目组才有权看的工艺卡。向量检索只认语义相似度，完全不认权限——这不是 bug，是我从一开始就漏掉的一层。这篇记下我把权限过滤塞进 RAG 的全过程，以及为什么「检索完再筛」这个看起来最省事的办法会把召回率打到 0.31。</p>
+        <h2>事故复盘：语义命中，权限越界</h2>
+        <p>我把那次测试的日志翻出来，同一类问题一共 7 次：员工能看到不该看的项目工艺参数。根因很清楚——入库时每个块只存了 <code>text</code> 和 <code>source</code>，没有存 <code>project_id</code>、<code>stage</code>、<code>allowed_roles</code> 这些元数据。系统里本来有一套完整的权限体系：项目级可见范围、阶段级子文件夹、职位角色（项目管理员 / PD / PQE / 生产模修），但那套体系只管住了文件下载，没管住 RAG。更要命的是我最初的处理方式：前端根据角色把越权的块隐藏掉。可答案已经进了 LLM 上下文，工艺参数已经生成完了，前端隐藏只是把危险结果藏起来，没有任何意义。</p>
+        <h2>第一版：post-filter，Top-K 被稀释</h2>
+        <p>最直觉的改法是「先按语义取 Top-20，再按权限筛掉没权的，剩下 5 个塞给 LLM」。我写了这么一版：</p>
+        <pre><code>def retrieve_post_filter(query, user, top_k=20):
+    hits = collection.query(query_texts=[query], n_results=top_k)
+    allowed = [
+        h for h, meta in zip(hits["documents"][0], hits["metadatas"][0])
+        if user.project_id in meta["project_ids"]
+        and user.role in meta["allowed_roles"]
+    ]
+    return allowed[:5]</code></pre>
+        <p>跑评测集，Recall@5 从 0.85 掉到 0.31。把失败题打开看就明白了：Top-20 里通常只有 3 到 5 个块属于当前用户的项目，筛完剩 3 个，其中还有 2 个只是语义相近的无关段落。<strong>post-filter 的致命问题是它在候选集之外做筛选——真正有权看且相关的块可能排在第 25 位，Top-20 阶段就已经被丢掉了。</strong>筛得越严，塞给 LLM 的上下文越差。</p>
+        <h2>第二版：pre-filter，把权限写进查询</h2>
+        <p>正确的顺序是把权限条件在向量检索之前就交给索引，让索引只在有权看的文档里做相似度排序。我用的是 Chroma 的 <code>where</code> 条件：</p>
+        <pre><code>def retrieve_pre_filter(query, user, top_k=5):
+    where = {
+        "$and": [
+            {"project_ids": {"$contains": user.project_id}},
+            {"allowed_roles": {"$contains": user.role}}
+        ]
+    }
+    hits = collection.query(
+        query_texts=[query],
+        n_results=top_k,
+        where=where
+    )
+    return hits["documents"][0]</code></pre>
+        <p>同一套评测集重跑，Recall@5 回到 0.83，相比不过滤的 0.85 只掉了 2 个点，越权次数 7 → 0。<strong>这 2 个点是必须付的代价：过滤缩小了候选空间，但换来的是结果从根上就不会越权。</strong>而且 pre-filter 把安全边界放在了检索层，就算以后换了 LLM、换了 prompt，权限也不会失效。</p>
+        <h2>元数据建模：三个字段够用</h2>
+        <p>过滤逻辑能不能跑对，取决于入库时的元数据。我把每个块需要携带的字段压到最少三个：<code>project_ids</code>（数组，一个块可能属于多个项目）、<code>stage</code>（阶段，用于子文件夹级联）、<code>allowed_roles</code>（展开成布尔键）。入库函数：</p>
+        <pre><code>def build_metadata(doc):
+    meta = {
+        "project_ids": [doc.project_id.upper()],
+        "stage": doc.stage,
+        "source": doc.file_name
+    }
+    for role in set(doc.allowed_roles) | {"admin"}:
+        meta["role_" + role] = True
+    return meta</code></pre>
+        <p>过滤时角色条件写成 <code>{"role_" + user.role: True}</code>，配合项目条件做 <code>$and</code>。这里有个我踩了两小时的坑，单独放在下一节讲。</p>
+        <h2>踩过的坑：list 元数据与 contains 的组合</h2>
+        <p>第一版我把 <code>allowed_roles</code> 存成 JSON 字符串 <code>"['PD', 'engineer']"</code>，然后用 <code>$contains: "PD"</code> 过滤，结果一条都匹配不上——字符串包含判断是整体匹配，不是数组元素匹配。改成真正的 list 之后，Chroma 又报 <code>InvalidArgumentException: Expected where value to be str, int, float or bool</code>，因为它这一版的 <code>$contains</code> 只支持标量。最后的解法是把角色展开成一组布尔键：<code>role_PD: true</code>、<code>role_engineer: true</code>。另外两个小坑：一是项目 ID 大小写混用（<code>X374X</code> 与 <code>x374x</code>）导致过滤空集，统一 <code>upper()</code> 后解决；二是表格块从父文档继承元数据时漏了 <code>project_ids</code>，检索时静默返回 0 条，我加了入库后抽样校验才揪出来。</p>
+        <h2>结论</h2>
+        <p>权限这类硬约束，绝不能放在 LLM 之后处理——答案一旦生成，藏起来也来不及了。pre-filter 相比 post-filter 的代价只是召回降 2 个点，收益却是越权归零和一条稳定的安全边界。<strong>RAG 里的「能不能看」属于检索条件，不是展示条件；把它写进 where 子句，比写在前端 if 里可靠得多。</strong></p>
+      `
+    },
+    {
+      slug: "batch-api-offline-inference",
+      category: "技术分享",
+      tags: ["AI", "Batch API", "学习笔记"],
+      date: "2026-11-30",
+      title: "把工作日报的周报生成搬进 Batch API：账单 312 → 165 元，代价是等 12 小时",
+      excerpt: "实时接口又快又贵，批量接口半价但要等。当周报是「周五晚上跑、周一早上看」的任务时，这笔账很好算——但第一次提交就吃了 400，还差点因为 24 小时窗口错过晨会。",
+      reading: 9,
+      content: `
+        <p>工作日报系统每周五要给 60 多名员工各生成一份周报。之前走实时 Chat Completions 接口：并发拉到 8 路，周五晚上跑 40 分钟，撞上限流就整批重试，上个月账单 312 元。把这批「没人催着要、晚上跑完第二天看」的任务搬进 Batch API 之后，账单降到 165 元，但第一次提交直接吃了 400，还差点因为 24 小时的完成窗口错过周一晨会。这篇记下迁移全过程，以及三个只有离线推理才会踩到的坑。</p>
+        <h2>为什么这批任务适合批量</h2>
+        <p>判断标准其实就两条：<strong>用户是否在等即时结果</strong>、<strong>任务是否能一次性攒够量</strong>。周报两条都满足——没人会在周五晚上 8 点盯着屏幕等自己的周报，而 60 份报告正好可以打成一个批次。Batch API 的价格是实时接口的一半，限流也更宽松。反过来说，我在 file-manager 里做的「上传文件后即时摘要」就绝对不能搬过去，用户就站在那里等。</p>
+        <h2>第一版 JSONL：400 报错与 request_id 映射</h2>
+        <p>Batch API 不吃普通请求，要上传一个 JSONL 文件，每行一个独立的请求。我第一次直接把请求体塞进去，接口回了 <code>400 Invalid request: 'custom_id' field is required</code>。补齐 <code>custom_id</code> 后能跑通了，这个字段是用来把结果映射回数据库的，我直接用「用户 ID + 周次」拼：</p>
+        <pre><code>import json
+from openai import OpenAI
+
+client = OpenAI()
+
+def build_jsonl(reports, model="gpt-4o-mini"):
+    lines = []
+    for r in reports:
+        lines.append(json.dumps({
+            "custom_id": "weekly_" + r["user_id"] + "_" + r["week"],
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": WEEKLY_PROMPT},
+                    {"role": "user", "content": r["raw"]}
+                ],
+                "temperature": 0.3,
+                "response_format": {"type": "json_object"}
+            }
+        }, ensure_ascii=False))
+    return "\\n".join(lines) + "\\n"</code></pre>
+        <p>提交之后拿到 <code>batch.id</code>，把这个 ID 写进 SQLite，前端就能显示「周报生成中」：</p>
+        <pre><code>batch = client.batches.create(
+    input_file_id=uploaded.id,
+    endpoint="/v1/chat/completions",
+    completion_window="24h"
+)
+db.execute("UPDATE weekly SET batch_id=? WHERE week=?",
+           (batch.id, week))</code></pre>
+        <h2>部分失败：批次 completed 不等于全部成功</h2>
+        <p>第二个坑是语义上的。批次状态变成 <code>completed</code> 之后，我以为是 60 份全部成功，结果解析输出文件时发现 <code>error</code> 文件里有 2 条——某两个员工的原始日报里含超长表格，触发了 <code>context_length_exceeded</code>。批次级状态和单条级状态是两回事，解析时必须逐条判断：</p>
+        <pre><code>for line in result_text.splitlines():
+    item = json.loads(line)
+    if item["response"]["status_code"] != 200:
+        failed.append((item["custom_id"], item["response"]["body"]))
+        continue
+    content = item["response"]["body"]["choices"][0]["message"]["content"]
+    save_report(item["custom_id"], json.loads(content))</code></pre>
+        <p>我把这 2 条失败的报告降级重写（截断表格、只保留汇总行）后单独重提，才凑齐 60 份。<strong>「批次完成」只代表服务端处理完了，不代表每条都成功，这个区别必须在代码里显式处理。</strong></p>
+        <h2>24 小时窗口带来的产品改动</h2>
+        <p>第三个坑是产品层面的。Batch API 给的是最长 24 小时的完成窗口，实际那批 60 份用了约 12 小时。这逼着我给周报加了一个状态机：<code>queued → running → completed / failed</code>，完成前前端显示进度而不是空白，完成后发邮件通知。以前是「点了就等 40 秒」，现在是「周五提交、周一收货」，用户预期完全不一样，我在提交按钮旁边加了一句「通常次日早晨完成」才没有同事来问「是不是卡住了」。</p>
+        <h2>踩过的坑</h2>
+        <p>除了上面三个，还有两个小的：一是 <code>custom_id</code> 长度有限制，我一开始把整个标题拼进去，报 <code>Invalid 'custom_id': must be 64 characters or less</code>，改成「用户 ID + 周次」后只有 20 来个字符；二是时区，<code>completion_window="24h"</code> 是从提交时刻算起，不是自然日，我按自然日写轮询任务时白等了一轮。</p>
+        <h2>结论</h2>
+        <p>Batch API 的账很好算：能攒够量、不要求即时返回的推理任务，成本直接砍半，限流压力也小。但它换走的是「即时性」，你得多做状态机、通知、逐条错误处理这三件事。<strong>我的判断标准是：用户愿意等多久，就决定这批任务该走实时还是批量——技术选型之前，先看清需求里那个隐含的 SLA。</strong></p>
+      `
+    },
+    {
+      slug: "rag-chunking-strategy",
+      category: "技术分享",
+      tags: ["AI", "RAG", "学习笔记"],
+      date: "2026-11-28",
+      title: "给 file-manager 重做 RAG 分块：一张 14 行工艺表被腰斩，改父子块后完整答案命中率 61% → 88%",
+      excerpt: "换了更强 embedding、加了 rerank、做了查询改写，Recall@5 涨到 0.85，「答案缺一半」的投诉却没停。把 Top-20 块打出来才发现：七成失败是切片切错了，模型再强也变不出块里没有的信息。",
+      reading: 9,
+      content: `
+        <p>file-manager 的智能检索上线三个月，我先后换过更强的 embedding、加过 rerank、做过查询改写，60 题评测集的 Recall@5 从 0.68 一路提到 0.85。可同事的反馈始终是那句：「文件能搜到，但答案总缺一半。」我一度以为模型还不够聪明，直到把失败的 23 道题逐条打开，才发现根子不在检索模型，而在我一个月前随手定下的切片参数——固定 512 token 窗口，把一张 14 行的工艺参数表从中间劈成了两半。这篇记下我重做分块策略的全过程，以及一个反直觉的结论：换模型解决不了「切错了」的问题。</p>
+        <h2>症状：检索命中了，答案却缺一半</h2>
+        <p>先看现象。评测集里有一道题：「X374X 制动盘的淬火温度和回火时间分别是多少？」检索 Top-5 里确实有那份工艺卡，rerank 后它还排在第一位，可 LLM 生成的答案里只有淬火温度，回火时间那一栏是空的。我一开始怀疑是 rerank 把正确的块挤掉了，把 Top-20 全打出来看，前 20 个块里没有任何一个同时包含这两列。<strong>这说明问题出在入库阶段——检索是在块（chunk）层面做的，块里没有的信息，模型再强也变不出来。</strong></p>
+        <h2>根因：512 token 固定窗口把表格腰斩</h2>
+        <p>我去翻了索引脚本，切片逻辑是当年写 demo 时图省事留下的：按 512 token 硬切，overlap 50。那张工艺参数表在 Markdown 里是 14 行，前 7 行落在第 3 个块，后 7 行落在第 4 个块，中间只 overlap 了两行表头。检索「回火时间」时命中第 4 块，但那一块丢了「X374X 制动盘」这个主语，rerank 打分自然不高；命中第 3 块时又完全没有回火列。我把这类失败归了类：23 道失败题里，14 道是表格/清单被切断，5 道是完整段落被切成两半导致指代（「它」「该工序」）悬空，剩下 4 道才是真正的检索问题。<strong>七成失败是切片造成的。</strong></p>
+        <h2>第一版修复：按标题边界切，表格整体不拆</h2>
+        <p>第一版我改了两件事：不再按 token 数硬切，而是优先在 Markdown 标题（## / ###）处断块；检测到表格则整块保留，宁可超长也不拆。切块函数核心是这样的：</p>
+        <pre><code>import re
+MAX_TOKENS = 512
+
+def split_document(md_text):
+    """按标题边界切块，表格整体保留不拆"""
+    lines = md_text.splitlines()
+    blocks, cur = [], []
+    for line in lines:
+        is_table = line.strip().startswith("|")
+        is_heading = bool(re.match(r"^#{2,3}\\s", line))
+        if is_heading and cur and not is_table:
+            blocks.append("\\n".join(cur))
+            cur = []
+        cur.append(line)
+    if cur:
+        blocks.append("\\n".join(cur))
+
+    out = []
+    for b in blocks:
+        # 表格不拆；超长块才按字数二次切（中文约 2 字符/token）
+        if len(b) &lt;= MAX_TOKENS * 2 or "|" in b:
+            out.append(b)
+        else:
+            out.extend(_hard_split(b, MAX_TOKENS * 2))
+    return out</code></pre>
+        <p>注意正则里的 <code>\\s</code> 和拼接里的 <code>\\n</code> 在写入配置时都要双写转义，否则模板字符串会把它们吃掉——这是我第一次跑的时候切块全挤成一行的原因。</p>
+        <h2>第二版：父子块 small-to-big，小块检索、大块喂给 LLM</h2>
+        <p>按标题切完，完整答案命中率从 61% 提到 76%，但没到我想停的程度——有的章节本身就长，整块塞进去后 LLM 被无关细节干扰。第二版我用了 small-to-big：用 256 token 的子块做检索（定位准），返回时把子块所属的 1024 token 父块整个喂给 LLM（上下文全）。子块继承父块的标题路径作为元数据，rerank 时用得上，跨文档检索时也能靠「X374X 制动盘 / 热处理工艺」这种路径把同类表格区分开。</p>
+        <h2>三轮数字：完整答案命中率 61% → 76% → 88%</h2>
+        <p>用同一套 60 题评测集复测，结论很干净：基线（512 硬切）61%；第一版（标题边界 + 表格不拆）76%；第二版（父子块 small-to-big）88%。Recall@5 同步从 0.85 涨到 0.93，p95 延迟从 620ms 到 710ms——多出的 90ms 是父块拼接和 rerank 的代价，换来 27 个百分点的完整答案率，这笔账划算。</p>
+        <h2>踩过的坑</h2>
+        <p>坑有三个。一是 overlap 别贪多：我试过把 overlap 从 50 加到 200，结果相邻块高度重复，Top-5 里塞进三个内容几乎一样的块，实际信息量反而下降，Recall@5 掉了 3 个点。二是父子块的 token 成本：父块 1024 token 喂给 LLM，单次问答输入从 2100 涨到 3400 token，一个月多花约 180 元，我给高频问题加了语义缓存才压回来。三是元数据继承：子块如果不带父块标题路径，「回火时间」会命中十几个不同零件的同类表格，rerank 根本分不清，必须把路径写进子块元数据。</p>
+        <h2>结论</h2>
+        <p>分块是 RAG 里最不起眼、也最容易被低估的一环。它决定了检索粒度的上限：<strong>模型再强，也只能从你切好的块里找答案。</strong> 我的经验是——有表格和清单的工程文档，别用固定 token 硬切；先用语义边界（标题、段落）切，表格整体保留；再上 small-to-big 兼顾定位精度和上下文完整。下次遇到「搜得到但答不全」，先别急着换 embedding，把 Top-20 块打出来看看，八成是切片出了问题。</p>
+      `
+    },
+    {
+      slug: "zero-shot-classification",
+      category: "技术分享",
+      tags: ["AI", "文本分类", "实践"],
+      date: "2026-11-28",
+      title: "给 NPI 上 AI 文件自动归类：零样本只有 71%，卡在「生产模修」和「工艺更改」的边界上",
+      excerpt: "以为零样本分类「给个类别名就能用」，480 份工艺文件跑出 71%，错例 112 份集中在两个边界模糊的类。补上业务定义和每类 3 个样例后到 89%，剩下的 11% 连老师傅都分不清。",
+      reading: 8,
+      content: `
+        <p>NPI 工程文件管理系统里，同事上传工艺文件时要在下拉框手选「阶段」和「子文件夹」，X374X 项目光阶段就有 7 个、子文件夹 20 多个，选错归档就串了。我想用 LLM 做自动归类，第一版只把类别名丢给模型，在 480 份历史文件上跑出 71% 准确率——错的那 139 份里，有 112 份集中在「生产模修」和「工艺更改」这两个类别的边界上。这篇记下我怎么把准确率从 71% 提到 89%，以及剩下 11% 为什么连老师傅都分不清。</p>
+        <h2>第一版：只给类别名，准确率 71%</h2>
+        <p>第一版 Prompt 简单粗暴：把 7 个类别名拼成列表，让模型「选出最匹配的一个」，temperature 设 0。480 份文件跑下来，准确率 71%。我把错例导成 CSV 逐条看，发现两个规律：一是模型对「生产模修」和「工艺更改」明显偏向某一个（后来发现「生产模修」在列表里排第 3，存在位置偏置）；二是很多文件标题本身信息量就不够，比如「更改通知单 03」，光看标题谁也不知道归哪一类。</p>
+        <h2>错在哪：类别边界模糊，置信度还虚高</h2>
+        <p>我找资深 PQE 同事聊，才明白这两个类别在业务上本来就有灰度：设备参数调整算「生产模修」，改了工艺参数表算「工艺更改」，但「换刀具后调整进给量」到底算哪个，问三个工程师能给出两个答案。<strong>模型学不会的边界，本质是业务定义本身没写清楚。</strong> 更麻烦的是置信度：我让模型顺带输出 0-1 的分数，结果 90% 的预测都给了 0.85 以上，这个数字根本没法用来做「低置信度转人工」的路由——自报分数在这里是不可信的。</p>
+        <h2>第二版：类别定义 + 每类 3 个样例 + 证据句</h2>
+        <p>第二版做了三件事：给每个类别写一句业务定义（尤其那两个边界类，写清「设备参数」和「工艺参数表」的区别），每类配 3 个真实历史文件名作样例，并要求模型输出一句判据文字而不是光秃秃的标签。分类函数长这样：</p>
+        <pre><code>CATEGORIES = {
+    "生产模修": "设备/模具本身的维修与参数调整，例：换刀具后调进给",
+    "工艺更改": "工艺文件、参数表、作业指导书的版本变更",
+    # ... 其余 5 类
+}
+
+def classify(title, client):
+    prompt = "你是 NPI 文件管理员。根据标题选一个类别：\\n"
+    for name, desc in CATEGORIES.items():
+        examples = ", ".join(EXAMPLES[name])
+        prompt += f"- {name}：{desc} 例：{examples}\\n"
+    prompt += f"\\n文件标题：{title}\\n"
+    prompt += "只输出 JSON：{ category, evidence }，evidence 是一句话判据"
+    out = client.chat(prompt, temperature=0,
+                      response_format={"type": "json_object"})
+    return json.loads(out)</code></pre>
+        <p>这里的 <code>\\n</code> 同样要在配置里写成双反斜杠，否则 prompt 里的换行会变成字面字符。</p>
+        <h2>置信度校准：用证据句代替自报分数</h2>
+        <p>既然自报分数不可信，我改用证据句做路由：让模型解释「为什么归到这一类」，再用一条简单规则判断——证据句里出现类别定义里的关键词（如「参数表」「版本变更」）视为高置信；含「可能」「似乎」「不确定」这类词就转人工队列。480 份文件里 53 份进了人工队列，同事只需复核这 53 份，其余 427 份直接入库，整体准确率到 89%，人工工作量比全手动少了 89%。</p>
+        <h2>踩过的坑</h2>
+        <p>三个坑。第一，temperature 必须设 0：我忘了设，同一批文件跑两次结果差了 6 个百分点，分类这种确定性任务不该有任何随机性。第二，标签顺序偏置：排在前面的标签被选中概率明显更高，我把「生产模修」从第 3 位挪到第 6 位，它的占比从 34% 掉到 22%，最后改成每次随机打乱顺序 + 三次投票取多数才稳定。第三，长文件名截断：有些文件名带完整路径和日期，超过 200 字符后模型只看到后半截，我把路径剥掉、只留 basename 再送进去。</p>
+        <h2>结论</h2>
+        <p>零样本分类适合「类别少、边界清晰、有人工兜底」的场景：接入成本低，不用标注数据，一周就能上线。但它救不了模糊的业务定义——那 11% 的错例里大半是连人都分不清的，这种时候与其继续调 Prompt，不如把边界问题拉回业务侧定义清楚，或者干脆保留人工确认。<strong>LLM 分类的上限，是类别定义的清晰度，不是模型的参数量。</strong></p>
+      `
+    },
+    {
+      slug: "query-rewriting-hyde",
+      category: "技术分享",
+      tags: ["AI", "检索", "学习笔记"],
+      date: "2026-11-27",
+      title: "给 file-manager 检索加了查询改写：Recall@5 从 0.68 到 0.81，HyDE 却把结果拖回 0.71",
+      excerpt: "大家都说「多改写几个查询就能召回到」，我照做后延迟翻了 2.4 倍、准确率反而掉。真正起作用的是 step-back 提问和 RRF 融合，HyDE 在我的工程文档场景里是负优化。",
+      reading: 10,
+      content: `
+        <p>file-manager 的智能检索上线后，同事用得最多的搜索词是「那个改过三次的工艺文件」这种口语化说法。我的向量检索对「X374X 制动盘 工艺变更」这类规范词召回得不错，一碰到这种模糊指代就抓瞎。我用 60 题评测集（就是《我给 AI 检索建了套 60 题评测集》那篇里建的）量了一下，Recall@5 只有 0.68。于是决定加查询改写，把用户一句话扩成多个检索 query。一个月后 Recall@5 到了 0.81，但中间 HyDE 那版一度掉到 0.71、延迟从 380ms 涨到 910ms。这篇记下每一版的真实数字和原因。</p>
+        <h2>基线：0.68 的 Recall@5 到底差在哪</h2>
+        <p>我先没急着改代码，把 60 道题按失败类型分了类。20 道失败的题里，11 道是「用户用了业务口语，文档里是规范术语」（比如搜「锁机流程」，文档里写的是「设备联锁控制」），6 道是「一个问句里藏了两个意图」（「找一下上周的报价，还有对应的图纸」），剩下 3 道是文档本身就没写清楚。也就是说，<strong>大部分失败不是向量库不行，而是查询词和文档词不在一个语义平面上</strong>——这正是查询改写能解决的问题。</p>
+        <h2>第一版：多查询改写，Recall@5 0.68 → 0.79，延迟 380 → 910ms</h2>
+        <p>我让模型把原始 query 改写成 4 个不同角度的检索式：原词、同义扩展、术语规范化、场景补全。4 个 query 各召回 Top-20，用 RRF（Reciprocal Rank Fusion）融合成最终列表。加上一路 step-back，代码核心是这样的：</p>
+        <pre><code>def rewrite_queries(q, client, n=4):
+    prompt = "把检索词改写成 %d 个不同角度的查询，保持业务实体词原样：" % n
+    out = client.chat(prompt + " 原词：" + q, temperature=0.3)
+    return [s.strip() for s in out.splitlines() if s.strip()][:n]
+
+def step_back(q, client):
+    return client.chat("这类问题在文档分类里属于哪一类？只答类名：" + q)
+
+def rrf_fuse(rankings, k=20):
+    scores = {}
+    for ranking in rankings:
+        for rank, doc_id in enumerate(ranking):
+            scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (k + rank + 1)
+    return sorted(scores, key=scores.get, reverse=True)
+
+# 4 路改写 + 1 路 step-back，各取 Top-20 后 RRF 融合，Top-15 送 rerank
+rankings = [search(s)[:20] for s in rewrite_queries(q, client) + [step_back(q, client)]]
+final_ids = rrf_fuse(rankings)[:15]</code></pre>
+        <p>Recall@5 从 0.68 涨到 0.79，收益是真的。但 p95 延迟从 380ms 涨到 910ms——一次搜索要等 4 路并发召回 + 1 次改写模型调用，瓶颈是改写模型那次约 400ms 的串行调用。后来我按 query 指纹把改写结果缓存起来（注意不是语义缓存，是完全一致的 key），重复问同一句话就跳过模型，p95 回落到 520ms。</p>
+        <h2>HyDE：看起来很美，实测把我拖回 0.71</h2>
+        <p>看过 HyDE（Hypothetical Document Embeddings）论文后我以为找到了银弹：让模型先「假想」一篇能回答问题的文档，再用假文档的 embedding 去检索，绕开查询词和文档词不对齐的问题。我照着实现，Recall@5 掉到 0.71。原因很具体：工艺文件里大量是参数表和编号（比如「HRC 38-42」「X374X-B-03」），模型生成的假文档是一段流畅的自然语言，里面编造的参数和真实文档对不上，embedding 反而被带偏。<strong>HyDE 适合答案能被自然语言复述的领域，不适合答案本身是精确编号和数值的工程文档</strong>。这是我这次最贵的一课：论文里的平均提升不代表你的数据分布。</p>
+        <h2>真正起作用的是 step-back：退一步问「这类问题属于什么」</h2>
+        <p>最后救场的是 step-back prompting：不改查询词本身，而是先抽象一层。「那个改过三次的工艺文件」step-back 成「工艺变更记录的版本管理」，再用这个抽象问题做一路额外召回，和多查询改写的结果一起 RRF 融合。这一步只多加一次模型调用，Recall@5 从 0.79 涨到 0.81，而且对那 11 道口语化失败题特别有效——它把「用户怎么问」映射到了「文档怎么分类」。</p>
+        <h2>踩过的坑</h2>
+        <p>坑一：改写漂移。第一版 prompt 没约束「不得改变业务实体」，模型把「退货流程」改成了「退款流程」，结果全偏。现在改写后做一次实体校验——原文里的编号和专名必须原样出现在每个改写式里，校验失败就丢弃该改写式。</p>
+        <p>坑二：RRF 的 k 不是照抄默认就行。我一开始用 k=60，融合后 Top-5 里经常挤进只在一个改写式里排第 19 名的文档；调到 k=20 后单路高排名文档的权重更突出。Recall@5 只动了 0.01，但同事的主观感受变化很大——指标不是全部。</p>
+        <p>坑三：别把「多召回」当「多相关」。4 路 Top-20 去重后有 47 篇，我差点全塞给模型做 rerank，token 会爆。最后 RRF 截断到 Top-15 再送 rerank，单请求 token 从 1.1 万降到 4300。</p>
+        <h2>结论</h2>
+        <p>三条结论：第一，<strong>查询改写解决的是词不对齐，不是文档缺失</strong>，先做失败分类再决定要不要改；第二，多查询改写 + RRF 是稳的收益，step-back 是性价比最高的那一档，HyDE 在我的工程文档场景是负优化，别看到论文就上；第三，改写本身要可缓存、可校验，否则延迟和漂移会吃掉全部收益。60 题评测集成了我唯一可信的判断依据，没有它我大概会凭「看起来搜得更全了」就把 HyDE 那版合进去。Recall@5 0.68 → 0.81 听着不大，换算成同事每天少翻三页搜索结果，值了。</p>
+      `
+    },
+    {
+      slug: "prompt-prefix-caching",
+      category: "技术分享",
+      tags: ["AI", "上下文缓存", "学习笔记"],
+      date: "2026-11-27",
+      title: "NPI 摘要的 system prompt 有 12000 token，一个空格让缓存命中率归零：前缀缓存踩坑记",
+      excerpt: "服务商说「重复的系统提示词自动打折」，我接上后账单从 840 变 839，几乎没动。排查两天发现前缀里拼了当前时间戳，字节级不一致直接 0 命中——缓存比想象中脆弱得多。",
+      reading: 9,
+      content: `
+        <p>NPI 的工艺卡摘要 system prompt 很长：角色设定、8 个字段的抽取规则、12 个 few-shot 示例、输出格式约束，加起来约 12000 token。每次调模型都要重新喂一遍，200 份工艺卡就是 240 万输入 token。看到服务商支持 prompt prefix caching（缓存命中的输入 token 按 1/10 计费），我以为改个参数就能省 90%。接上第一周账单从 840 块变成 839 块——几乎没动。查了两天才找到原因，这篇完整记下。</p>
+        <h2>前缀缓存不是语义缓存：它比的是字节，不是意思</h2>
+        <p>先厘清一个我一开始搞混的概念。语义缓存是把「意思相近的问答」复用之前的回答；前缀缓存是把「一模一样的提示词前缀」在服务端存下来，下次请求只要开头那段字节完全相同，就直接复用已处理的 KV，命中部分的输入 token 打 1 折。<strong>它不做任何语义匹配，一个空格、一个换行、一个字段顺序不同，就算 miss</strong>。这个区别决定了后面所有的坑。</p>
+        <h2>第一版：接了缓存，命中率 0%</h2>
+        <p>我按文档在请求里加了缓存断点，跑了一批测试，响应 usage 里的 <code>cache_read_input_tokens</code> 一直是 0。翻请求日志发现，我的 system prompt 模板里拼了一行 <code>generated at 2026-11-20 09:31:42</code>——为了排查方便加的时间戳。每次请求这一行都不同，整个前缀从那行起就对不上，缓存永远 miss。删掉时间戳后，同一批请求的 <code>cache_read_input_tokens</code> 变成 11800，命中率从 0% 到 92%（剩下 8% 是字段集不同的请求）。</p>
+        <pre><code>def build_system_prompt(rules, examples):
+    stable = render_rules(rules)          # 角色 + 8 个字段规则，约 6800 token
+    variable = render_examples(examples)  # 12 个 few-shot，放断点之后
+    return [
+        {"type": "text", "text": stable,
+         "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": variable},
+    ]
+
+usage = resp["usage"]
+cached_ratio = usage["cache_read_input_tokens"] / usage["input_tokens"]
+if cached_ratio < 0.6:
+    alert("prefix cache degraded: %.2f" % cached_ratio)</code></pre>
+        <p>还有个教训：<strong>断点要落在「稳定且足够长」的文本末尾</strong>。服务商要求缓存段至少 1024 token，我最初把断点放在只有 400 token 的角色设定后面，直接收到 400 报错 <code>cache_control blocks must be at least 1024 tokens</code>。把角色设定 + 8 个字段规则（合计约 6800 token）合成第一段才通过。</p>
+        <h2>工具定义的位置也能毁掉缓存</h2>
+        <p>第二个坑更隐蔽。我给摘要任务配了 3 个工具（查工艺参数、查变更记录、写库），工具定义默认被序列化在 system prompt 之后、用户消息之前。分批请求里我按阶段动态裁剪工具——A 阶段只给 2 个，B 阶段给 3 个。结果 B 阶段永远 miss，因为工具定义插在缓存前缀和用户消息之间，序列一变后面全失效。<strong>解法是工具定义固定全量，本阶段可用哪些工具改用 prompt 里的文本说明</strong>，让字节序列保持稳定。改完 B 阶段命中率也从 0% 上到 90%。</p>
+        <h2>TTL 5 分钟：低峰期反而更贵</h2>
+        <p>缓存有 TTL，服务商默认 5 分钟（可配 1 小时但要贵 1.15 倍）。凌晨批量跑没问题，白天人工触发的摘要往往间隔超过 5 分钟，缓存全过期，命中率掉到 40%。更坑的是写入缓存本身加价（我这边写缓存 token 按 1.25 倍计费），命中率低于约 60% 时，前缀缓存反而比不用更贵。我把调用按时间聚成 4 分钟一批后，命中率回到 88%，月账单从 840 降到 310 块。关键认知是：<strong>缓存不是「开了就省」，是要算命中率门槛的</strong>。</p>
+        <h2>踩过的坑</h2>
+        <p>坑一：只看请求数算命中率。92% 看着很美，实际命中的 token 只占总输入的 71%——有些请求前缀短、用户消息长。现在我自己记 <code>cached_tokens / input_tokens</code> 这个比值，低于 60% 就报警。</p>
+        <p>坑二：改了 few-shot 的顺序，顺手把「输出格式约束」从示例后挪到了示例前，那一段又变进缓存段，字节全变，命中率归零一整天。规则很简单：<strong>缓存段一旦上线就冻结，任何改动都当作新版本重新预热</strong>。</p>
+        <h2>结论</h2>
+        <p>前缀缓存是个「细节全在字节里」的优化。三条结论：第一，把前缀当成不可变常量来设计，别拼时间戳、别拼随机 id、别动态裁剪工具；第二，断点要落在稳定且超过最低 token 门槛的位置；第三，算清命中率门槛和 TTL，低峰期宁可关掉缓存。做完后 NPI 的 12000 token system prompt 从每份全价变成每份 1 折，月账单 840 → 310。这个优化没有新增任何模型能力，纯粹是把「重复的东西别重复算」做到了字节级。</p>
+      `
+    },
+    {
+      slug: "llm-fault-tolerance",
+      category: "技术分享",
+      tags: ["AI", "容错", "学习笔记"],
+      date: "2026-11-26",
+      title: "给 NPI 批量摘要加了容错层：一次 503 让 200 份工艺卡全崩，逐条落库 + 幂等键后失败率 3.1%→0.2%",
+      excerpt: "我原以为「多试几次」就等于稳，结果一次全量重试把网关打挂、账单翻倍。真正的容错不是消灭失败，而是在预算内可控地失败，并且失败不留副作用。",
+      reading: 11,
+      content: `
+        <p>NPI 系统里有个批量摘要任务：把新上传的 200 份工艺卡交给模型，每份抽出「关键工艺参数 + 变更点」存进数据库。这个任务跑在 waitress 服务里，凌晨定时执行。上周三它第一次全线崩了——跑到第 137 份时模型服务返回 503，异常一路冒泡，批处理直接退出，前 136 份已经生成的摘要也没来得及落库，因为我把写入放在循环最后统一提交。第二天主管问「昨晚的摘要呢」，我只能回答「重跑」。这篇记下我怎么给这条链路补上容错层，把失败率从 3.1% 压到 0.2%。</p>
+        <h2>第一次崩溃：一次 503，200 份全军覆没</h2>
+        <p>最初的循环是「调模型 → 拿到结果 → 存内存列表 → 循环结束统一入库」。这个结构有两个致命问题：一是没有任何超时和重试，模型服务抖一下整个任务就中断；二是结果攒在内存里，中断即全丢。当晚的日志只有一行 <code>HTTPError: 503 Service Unavailable</code>，没有 trace，也没有已完成的进度。我盯着空数据库看了十分钟，才接受「200 份要重来」这个事实。</p>
+        <p>更糟的是，重跑时前 136 份也重新调了一遍模型——同样的输入、同样的输出，白烧了一轮 token。那天我才明白：<strong>容错的第一步不是「失败后怎么办」，而是「失败时已经付出的代价能不能保住」</strong>。</p>
+        <h2>天真重试：账单翻倍，还差点把网关打挂</h2>
+        <p>我第一反应是加个重试循环：<code>for i in range(5): try: ... except: continue</code>。跑了一晚，摘要是齐了，但账单从平时的 40 块涨到 93 块。查日志发现，模型服务当时处于半不可用状态，每次 503 我都立刻重试，5 次请求在 2 秒内全打过去，等于给一个已经喘不过气的服务又补了 4 刀。这就是重试最反直觉的地方：<strong>重试不会凭空消灭失败，它只是把失败复制到更多请求上</strong>。</p>
+        <p>退避 + jitter 的细节我在《模型路由与限流》那篇写过，这里不再重复。这篇我把重点放在另外两件更少被提起的事：预算和幂等。</p>
+        <h2>超时预算分层：别用一个 timeout 走天下</h2>
+        <p>我原来只设了一个 <code>timeout=30</code>，结果一次卡住的请求能拖死整批。改成三层预算后，单次调用的「最坏耗时」变成可预测的：</p>
+        <pre><code>class LLMCallBudget:
+    def __init__(self, connect=2.0, read=8.0, total=12.0, max_retry=2):
+        self.connect = connect   # TCP/TLS 握手上限
+        self.read = read         # 单次响应读取上限
+        self.total = total       # 含重试的整体预算
+        self.max_retry = max_retry
+
+    def call(self, client, payload):
+        deadline = time.monotonic() + self.total
+        for attempt in range(self.max_retry + 1):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise BudgetExceeded("total budget exhausted")
+            try:
+                return client.chat(
+                    payload,
+                    timeout=(self.connect, min(self.read, left)),
+                )
+            except (ReadTimeout, HTTPError) as e:
+                if attempt == self.max_retry or (isinstance(e, HTTPError) and e.code == 400):
+                    raise
+                # 400 是请求本身错，重试无意义；其余只在剩余预算内退避重试
+                backoff = min(0.5 * 2 ** attempt, left)
+                time.sleep(backoff + random.uniform(0, 0.2))</code></pre>
+        <p>关键点是 <code>left = deadline - time.monotonic()</code>：每次重试前先算剩余预算，不够就直接放弃，绝不「为了重试而重试」。整体预算 12 秒、最多 2 次重试意味着单份工艺卡最坏 12 秒必返回，200 份的上界就可控了。另外我把 400 排除在重试之外——请求本身有问题，重试一百次也是同样的 400。</p>
+        <h2>熔断：别对已经挂掉的服务继续试</h2>
+        <p>预算管的是单次调用，熔断管的是整条链路。我加了一个极简熔断器：滑动 30 秒内失败 5 次就打开，打开后 60 秒内直接抛 <code>CircuitBreakerOpen</code> 不再发请求，60 秒后放一个半开探测请求过去，成功就闭合、失败就再等 60 秒。</p>
+        <pre><code>class CircuitBreaker:
+    def __init__(self, window=30, threshold=5, cooldown=60):
+        self.failures = deque()   # 最近失败时间戳
+        self.opened_at = None
+
+    def allow(self):
+        if self.opened_at and time.time() - self.opened_at < self.cooldown:
+            raise CircuitBreakerOpen("skip call, service likely down")
+        return True
+
+    def record(self, ok):
+        now = time.time()
+        if not ok:
+            self.failures.append(now)
+        self.failures = deque(t for t in self.failures if now - t <= self.window)
+        if len(self.failures) >= self.threshold:
+            self.opened_at = now</code></pre>
+        <p>熔断上线后的第一次真实故障，它在第 3 次 503 就打开了，后面 63 份直接走降级路径，而不是傻等超时。这比「每份都重试 2 次再失败」省了将近 4 分钟。</p>
+        <h2>幂等键：重试绝不能重复入账</h2>
+        <p>还有一个隐蔽的坑：一次调用超时了，但服务端其实已经处理完并返回了结果，只是响应在网络里丢了。客户端重试就成了重复请求，摘要会被写入两次——数据库里出现两条一样的工艺卡摘要。我的解法是每次调用生成幂等键 <code>idempotency_key = sha1(part_no + stage + content_hash)</code>，服务端和本地各存一张去重表，重复键直接返回第一次的结果。这样「重试」这个动作在语义上就安全了。</p>
+        <h2>踩过的坑</h2>
+        <p>坑一：降级路径不能也调模型。我一开始降级是「换个便宜模型再试一次」，结果模型服务整体故障时便宜模型也挂，等于没降。现在降级改成「返回上一版人工确认过的摘要 + 标记 stale」，彻底不依赖模型。</p>
+        <p>坑二：幂等键里别放时间戳。我第一版把当前时间拼进键，等于每次重试都是新键，去重表完全失效。键只能由输入的业务字段构成。</p>
+        <p>坑三：把「部分成功」当成失败。200 份里成功 197、失败 3，我原来整个任务标红重跑，现在改成逐条记录状态，只重跑失败的那 3 份——这才是容错该有的颗粒度。</p>
+        <h2>结论</h2>
+        <p>这次最大的认知修正是：<strong>容错不是「多试几次」，而是「在预算内、可控地失败，并且失败不发生副作用」</strong>。我最后落地的四层是——分层超时给上界、退避重试不发疯、熔断保护下游、幂等键保证重试安全；再加上逐条落库和只重跑失败项，把失败率从 3.1% 压到 0.2%，凌晨再也没让我重跑过整批。下次再有人说「加个重试就好了」，我会先问：预算多少？幂等怎么保证？</p>
+      `
+    },
+    {
+      slug: "pii-redaction-before-api",
+      category: "技术分享",
+      tags: ["AI", "数据安全", "实践"],
+      date: "2026-11-26",
+      title: "日报发给云端模型前我先做了一层脱敏：正则 + 本地小模型双通道，泄露 0 例但回填踩了四个坑",
+      excerpt: "全量打码保住了合规却毁掉了摘要——18 个「某某」分不清谁干了什么。改成「可逆占位符 + 映射表回填」后，模型能区分人与项目，真值却一步也没出域。",
+      reading: 10,
+      content: `
+        <p>工作日报系统每周要做一件事：把 180 份员工日报汇总成一页周报。日报原文里全是姓名、工号、手机号、项目代号，还有偶尔顺手写进去的客户名。把这些原文直接贴给云端模型，我心里不踏实——不是怕模型泄露，是怕「数据出域」这件事本身过不了合规。但全打码又不行，我试过把手机号和姓名一律替换成星号，结果模型生成的周报里全是「某同事在某项目完成了某工作」，主管看完只回了我两个字：重写。这篇记下我最后落地的「脱敏—映射—回填」三段式，以及回填踩的坑。</p>
+        <h2>第一版：全量打码，摘要废了</h2>
+        <p>最初我用一组正则把手机号、工号、邮箱全换成星号串，姓名用「某某」代替。跑出来的周报我看了想笑：18 个「某某」在同一个项目里干活，根本分不清谁做了什么。更糟的是，项目代号被替换后，模型失去了区分业务线的能力，把三条不同产品线的进展揉成了一段。这次失败给了我一个明确的判断标准：<strong>脱敏的目标不是「看不见」，而是「不可识别但仍可区分」</strong>——同一个人跨日报要能对应上，不同人不能被混为一谈。</p>
+        <h2>双通道识别：正则抓结构化，小模型抓上下文</h2>
+        <p>我把 PII 分成两类。结构化的一类（手机号、工号、邮箱、身份证）格式固定，用正则就够了；上下文的一类（人名、项目代号、客户名）没有固定格式，得靠一个本地小模型做 NER。两条通道合并成一张「待脱敏清单」，再去重、去嵌套（比如手机号里嵌套的工号片段）。</p>
+        <pre><code>PII_PATTERNS = {
+    "PHONE":   re.compile(r"(?<![0-9])1[3-9][0-9]{9}(?![0-9])"),
+    "EMP_ID":  re.compile(r"E[0-9]{5,6}"),
+    "EMAIL":   re.compile(r"[A-Za-z0-9._+-]+@[A-Za-z0-9-]+[.][A-Za-z]{2,}"),
+    "ID_CARD": re.compile(r"(?<![0-9])[0-9]{17}[0-9Xx](?![0-9])"),
+}
+
+def redact(text, ner_model):
+    hits = []  # (start, end, type)
+    for typ, pat in PII_PATTERNS.items():
+        hits += [(m.start(), m.end(), typ) for m in pat.finditer(text)]
+    for ent in ner_model(text):
+        if ent.label_ in ("PERSON", "PROJECT", "ORG"):
+            hits.append((ent.start_char, ent.end_char, ent.label_))
+    return merge_overlaps(sorted(hits))  # 长片段优先，去嵌套</code></pre>
+        <p>我拿 80 份脱敏日报做了对照：纯正则召回 92%，漏掉的主要是人名和项目代号；加上本地 NER 小模型后召回 98.6%，剩下 1.4% 是一些缩写代号（比如 X374X 这种项目代号），后来我加了一个项目代号词典补上。</p>
+        <h2>可逆映射表：脱敏—分析—回填</h2>
+        <p>核心设计是用占位符代替真值，占位符长这样：<code>⟦PERSON_3⟧</code>、<code>⟦PHONE_1⟧</code>。本地保存一张「占位符 → 真值」的映射表，绝不外传。流程是：原文先脱敏成占位符文本 → 把占位符文本发给模型做摘要 → 拿回摘要后在本地把占位符回填成真值（或回填成脱敏后的代号，取决于给谁看）。</p>
+        <pre><code>def make_placeholders(text, hits):
+    mapping = {}
+    parts, last = [], 0
+    for start, end, typ in hits:
+        parts.append(text[last:start])
+        key = "⟦" + typ + "_" + str(len(mapping)) + "⟧"
+        mapping[key] = text[start:end]
+        parts.append(key)
+        last = end
+    parts.append(text[last:])
+    return "".join(parts), mapping   # mapping 只留本地
+
+def restore(summary, mapping):
+    for key, value in mapping.items():
+        summary = summary.replace(key, value)
+    return summary</code></pre>
+        <p>这样模型看到的是结构完整的文本——「⟦PERSON_3⟧ 在 ⟦PROJECT_1⟧ 完成了 X」，能区分人、能区分项目，但拿不到任何真值。80 份日报跑下来，周报质量回到全量打码前的水平（主管盲评 4.3/5），而外发文本里 PII 泄露 0 例。</p>
+        <h2>踩过的坑</h2>
+        <p>坑一：模型会改写占位符。有一版输出里 <code>⟦PERSON_3⟧</code> 变成了方括号包住的形式，或者被拆成两半，回填直接失效。我在 prompt 里明确要求「原样保留占位符标记，不得改写」，并在回填前做一次正则归一，把常见变体修回标准占位符。</p>
+        <p>坑二：占位符比原词长，token 反而涨了。手机号 11 位换成一个占位符有近 10 个字符，token 没省反而略增。如果对成本敏感，可以用更短的占位符，但可读性会下降，这是个取舍。</p>
+        <p>坑三：流式输出回填会撕裂。占位符是逐字到达的，边流边回填会在标记只到一半时匹配失败。我改成「流式阶段不回填，等整段生成完再一次性回填」，牺牲了一点实时性，换正确性。</p>
+        <p>坑四：映射表别写进日志。我一度把映射表打进 debug 日志排查问题，那等于脱敏全白做——真值又回到日志里了。现在映射表只存在内存，任务结束即销毁。</p>
+        <h2>结论</h2>
+        <p>这次的结论是：<strong>敏感数据出域前，脱敏要做成「可逆的占位符」，而不是「不可逆的打码」</strong>。打码保住了合规却毁掉了语义；占位符既能让模型正常分析，又能把真值锁在本地，回填后读者看到的是完整信息。代价是多维护一张映射表、多写一层回填逻辑，还要防住「模型改写占位符」「映射表进日志」这类细节。<strong>脱敏不是把信息抹掉，是把信息换一种只有你能还原的形式。</strong></p>
+      `
+    },
+    {
+      slug: "function-calling-strict-schema",
+      category: "技术分享",
+      tags: ["AI", "Function Calling", "学习笔记"],
+      date: "2026-11-26",
+      title: "给 PDF 工具箱接 Function Calling 抽发票字段：strict 模式下 5 个字段全返回 null，我差点以为是模型瞎了",
+      excerpt: "以为一行 strict=true 就能保证字段齐全，结果先吃两个 400，又碰到「格式全对、值全错」。严格模式管得了格式，管不了语义——最后靠可空类型 + 逐字段校验才把准确率从 78% 拉到 96%。",
+      reading: 10,
+      content: `
+        <p>PDF 工具箱里一直有个半成品功能：从报销发票里抽出金额、日期、供应商、税号，填进台账。第一版我用一句 prompt「请输出 JSON」让模型自己组装字段，格式飘得厉害——有时裹一层 markdown 代码块，有时把金额写成带人民币符号的字符串，有时干脆漏掉税号。这周我把它换成 Function Calling 的严格模式（Structured Outputs），以为一行 <code>strict=True</code> 就万事大吉，结果先撞了两个 400 报错，又发现严格模式救不了「格式全对、值全错」。这篇记下我踩的坑和最后落地的参数。</p>
+        <h2>第一版：让模型「输出 JSON」，字段缺失率 22%</h2>
+        <p>最早的实现是 prompt 末尾加一句「只返回 JSON，字段包括 amount、date、vendor、tax_id、invoice_no」。我拿 120 张真实发票（脱敏后）跑了一遍，字段完整率只有 78%：22% 的发票至少缺一个字段，其中税号缺失最严重，因为很多发票上写的是「统一社会信用代码」而不是「税号」，模型不会自动对应。那阵子我每天都写一堆正则去擦屁股——去掉代码块围栏、把「￥1,280.00」清洗成 1280.0、把中文日期转成 ISO 格式。这种「生成后清洗」的代码越堆越多，我意识到问题不在清洗，在于输出格式根本没有被约束。</p>
+        <h2>严格模式：我以为一行参数就够了</h2>
+        <p>Function Calling 配 <code>strict=True</code> 后，服务端会保证模型输出严格符合我给的 JSON Schema——字段名、类型、必填项都不会跑偏，理论上我那些清洗代码全可以删。于是我把 schema 写好后直接调用，结果收到两个 400：</p>
+        <pre><code>400 Invalid 'tools[0].function.parameters':
+    expected schema to have 'additionalProperties' set to 'false'
+400 Invalid function_call:
+    'tools[0].function.parameters.properties.amount' must be required
+    in the 'required' array when strict mode is enabled</code></pre>
+        <p>这两个报错把严格模式的两条硬规矩摆到了台面上：<strong>所有字段都必须列进 required，且必须显式声明 additionalProperties=false</strong>。它不允许「可选字段」这种模糊状态，因为约束引擎要保证输出结构完全确定。我一开始把 tax_id 设成可选（有些发票确实没有），想靠 omit 表达「没抽到」，这在严格模式下直接被拒。</p>
+        <p>解法是用可空类型替代「可选字段」：字段照旧全部 required，但类型写成 <code>["string", "null"]</code>，抽不到就显式返回 null。这反而是个好事——下游再也不用区分「字段不存在」和「字段为 null」，两种状态统一了。</p>
+        <pre><code>INVOICE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "extract_invoice",
+        "description": "从发票文本中抽取结构化字段，抽不到填 null，不要猜测。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "amount":   {"type": ["number", "null"], "description": "价税合计数值，纯数字"},
+                "date":     {"type": ["string", "null"], "description": "开票日期 YYYY-MM-DD"},
+                "vendor":   {"type": ["string", "null"], "description": "销售方名称"},
+                "tax_id":   {"type": ["string", "null"], "description": "销售方统一社会信用代码"},
+                "invoice_no": {"type": ["string", "null"], "description": "发票号码"}
+            },
+            "required": ["amount", "date", "vendor", "tax_id", "invoice_no"],
+            "additionalProperties": False
+        },
+        "strict": True
+    }
+}</code></pre>
+        <h2>严格模式管格式，管不了语义</h2>
+        <p>接上严格模式后，格式问题一夜消失：120 张发票的输出全部合规，可以按字段名直接取值，清洗代码删了六十多行。但我高兴得太早——抽查发现有一张发票的 <code>amount</code> 填了 128.0，而票面价税合计是 1280.0，少了一位。格式完全合法，类型也对，值却是错的。还有一张把「开票日期」当成了「校验码日期」。</p>
+        <p>这就是我这次最大的认知修正：<strong>严格模式保证的是「输出的形状」，不是「输出的内容」</strong>。模型依然可能在合法的结构里填一个错误的值。所以校验不能省，但要换一种校验——不再是修格式，而是查语义。我加了两道程序侧的检查。</p>
+        <pre><code>def validate_invoice(data, raw_text):
+    errs = []
+    if data["amount"] is not None and data["amount"] <= 0:
+        errs.append("amount_nonpositive")
+    if data["date"] and not re.match(r"^20\\d{2}-\\d{2}-\\d{2}$", data["date"]):
+        errs.append("date_bad_format")
+    if data["tax_id"] and len(data["tax_id"]) not in (18, 20):
+        errs.append("tax_id_bad_length")
+    # 数值必须能在原文里找到对应数字串，防止少一位/多一位
+    if data["amount"] is not None:
+        cand = {f"{data['amount']:.2f}", f"{data['amount']:.0f}"}
+        if not any(c in raw_text for c in cand):
+            errs.append("amount_not_in_source")
+    return errs</code></pre>
+        <p>其中 <code>amount_not_in_source</code> 这条最管用，它专门抓那种「格式对、数字错一位」的情况。命中校验的发票不自动入账，转人工复核队列。120 张跑下来，字段完整率从 78% 升到 100%（缺字段变显式 null），准确率（值也对）从 78% 升到 96%，剩下 4% 全被校验拦下来转人工，没有一个错误值流进台账。</p>
+        <h2>踩过的坑</h2>
+        <p>坑一：strict 模式下不支持 <code>description</code> 之外的复杂 schema 特性。我一开始想用 <code>pattern</code> 约束日期格式，返回报错 <code>Unsupported parameter: 'pattern' is not supported with strict mode</code>。格式校验只能挪到应用层自己做，上面那段正则就是这么来的。</p>
+        <p>坑二：枚举字段的幻觉。我给发票类型加了 enum <code>["增值税专用发票", "普通发票"]</code>，以为能把类型锁死。结果模型对看不清的票会「猜一个最像的」填进去——enum 只会限制取值范围，不会阻止模型在范围内瞎选。后来我给 enum 加了一个显式的 <code>"无法识别"</code> 选项，看不清就选它，误判率从 9% 降到 2%。</p>
+        <p>坑三：并行抽多张发票时我用了同一个工具定义、把 20 张票拼在一条消息里，结果模型只返回了一个函数调用。Function Calling 一次可以返回多个 call，但前提是得在 prompt 里明确要求「对每张发票各调用一次」，并且用 <code>parallel_tool_calls=True</code>。加上之后才真正并行，20 张票的耗时从串行 42 秒降到 6 秒。</p>
+        <h2>结论</h2>
+        <p>这次的结论有点反直觉：<strong>Function Calling 的严格模式解决的是「输出能不能被程序用」，不是「输出对不对」</strong>。它值钱的地方在于把字段缺失率从 22% 干到 0、把六十多行清洗代码删掉；而值错的问题，还得靠领域校验和「数字必须能在原文找到」这类硬规则去兜。我现在的实现是三层：schema 约束形状、可空类型表达缺失、应用层校验语义，出错的转人工。<strong>别指望一个 strict 参数替代全部工程质量。</strong></p>
+      `
+    },
+    {
+      slug: "llm-as-judge-calibration",
+      category: "技术分享",
+      tags: ["AI", "评测", "实践"],
+      date: "2026-11-26",
+      title: "让模型给工作日报打分，和人工评分相关性只有 0.42：加了锚点和位置对调后到 0.79",
+      excerpt: "用 LLM 当裁判评周报质量，分数看着挺合理，一对照人工评分几乎不相关。位置、长度、自我偏好三个偏见轮番上阵，最后靠 rubric 锚点 + 顺序对调把它校准到能用。",
+      reading: 11,
+      content: `
+        <p>工作日报系统里有个需求：每周要评出「主动性最强」的员工，靠主管人工读 180 份日报，两天才能出结果。我想偷个懒——让模型读一遍直接打分。第一次跑出来的分数看着很像那么回事，1 到 5 分均匀分布，还写了点评。直到我把主管的盲评结果拿出来对照，Spearman 相关系数只有 0.42，基本等于随机排序。这篇记下我怎么把一个「看起来很懂」的 LLM 裁判，校准到一个勉强可信的评分器。</p>
+        <h2>第一版：一句「打个分」，分数全挤在 4 分</h2>
+        <p>我的 prompt 只有一句：「请评估这份周报的主动性，打 1-5 分并说明理由。」跑完 180 份，我做了个直方图，发现 71% 的周报都得了 4 分，1 分和 5 分各只有两三份。模型对「主动性」这种抽象维度的判断，退化为一种保守的默认打分——它不敢给低分，也不轻易给满分。更糟的是和主管盲评对照后相关性只有 0.42。那一刻我意识到，<strong>模型不是在评分，它是在表演评分</strong>。</p>
+        <h2>三个偏见轮番上阵</h2>
+        <p>我拿 40 份有人工分数的样本做诊断，找出三个系统性偏见。一是<strong>位置偏见</strong>：同一份周报放在对比列表的第一个，比放在第三个平均多得 0.6 分——模型倾向于给靠前的选项更高分。二是<strong>长度偏见</strong>：把一份普通周报机械地扩写（复制粘贴凑字数）后，分数从 3.1 涨到 4.2，而内容质量没变。三是<strong>自我偏好</strong>：如果 prompt 里带了「这是 AI 辅助生成的周报」这类字样，评分会偏高一点点，因为模型对自己的输出风格更熟悉。三个偏见叠在一起，相关性 0.42 就不奇怪了。</p>
+        <h2>第一剂药：rubric 加锚点样例</h2>
+        <p>我不再问「打分」，而是先定义什么叫 1 分、什么叫 5 分——写一版评分细则（rubric），每个分数档配一段真实的历史日报片段作为锚点。让模型和这些锚点比，而不是凭空给分。这一版 prompt 里有将近 900 字的细则和 5 个锚点样例，token 成本涨了，但分数分布终于拉开了，相关性从 0.42 升到 0.61。</p>
+        <pre><code>RUBRIC = """你是日报评审员。按以下锚点给「主动性」打分(1-5)：
+1分：只罗列被动完成的任务，无问题无思考。例：「今日完成A、B任务。」
+3分：完成工作并记录问题，但无改进动作。例：「完成A，遇到B异常，已反馈。」
+5分：主动发现问题并推动闭环，有量化结果。例：「发现良率下降3%，自行排查定位夹具磨损，更换后恢复，已同步SOP。」
+先逐条对照锚点说明匹配理由，再给分。只输出 JSON。"""</code></pre>
+        <p>有个细节值得记：我先让模型写「匹配理由」再给分，而不是直接给分，这个「先解释后结论」的顺序让相关性又涨了 0.04。模型一旦先把原文证据摆出来，就不太好意思凭印象乱给分了。</p>
+        <h2>第二剂药：位置对调 + 长度归一</h2>
+        <p>针对位置偏见，我用了最笨也最有效的办法：每份周报评两遍，一遍放列表第一、一遍放最后，取两次分数的平均值。成本翻倍，但位置带来的 0.6 分偏差基本被抵消。针对长度偏见，我在送进模型前把每份日报截断到 800 字（超出部分只保留带数字和动词的句子），避免「字数多=分高」的假象。</p>
+        <pre><code>def judge_report(report, rubric, client):
+    def score(text, order):
+        msgs = [{"role": "system", "content": rubric},
+                {"role": "user", "content": json.dumps({
+                    "target": text,
+                    "anchors": ANCHORS,
+                    "order": order
+                }, ensure_ascii=False)}]
+        out = client.chat.completions.create(
+            model="judge-model", temperature=0, messages=msgs)
+        return json.loads(out.choices[0].message.content)["score"]
+    # 同一份评两次，位置互换取均值，抵消位置偏见
+    a = score(normalize_len(report), "first")
+    b = score(normalize_len(report), "last")
+    return (a + b) / 2</code></pre>
+        <h2>校准：拿人工盲评当尺子</h2>
+        <p>最后一步是校准。我让两位主管对 40 份日报独立盲评，取两人一致的部分当金标准，然后调 rubric 的锚点和 prompt，看相关系数怎么变。过程是纯工程式的迭代：改一版，跑一遍 40 份，算一次 Spearman。最终 0.42 → 0.61（加锚点）→ 0.72（先解释后给分）→ 0.79（位置对调 + 长度归一）。剩下的 0.21 差距主要来自「主管知道某员工这周在做难项目」这类模型拿不到的上下文——这部分我认为不该强求消除，评分器本来就该只评文本里写得出来的东西。</p>
+        <h2>踩过的坑</h2>
+        <p>坑一：我用生成周报的那个模型去评周报，后来发现它对自家文风有明显偏爱，换成另一个厂商的模型当裁判后相关性涨了 0.05。<strong>裁判要和被评对象解耦。</strong>坑二：<code>temperature</code> 忘设成 0，同一份日报两次评出 3 分和 5 分，相关系数直接崩。坑三：金标准本身不可靠——两位主管盲评的一致率只有 68%。我又加了一轮讨论定标，把分歧样本剔掉后才敢当尺子用。<strong>尺子本身歪的时候，校准出来的结果只会更歪。</strong></p>
+        <h2>结论</h2>
+        <p>用 LLM 当裁判不是「让它打个分」这么简单，它更像一个需要校准的测量仪器。这次最大的收获是：<strong>LLM 评分天然带着位置、长度、自我偏好三种系统误差，不校准的话，它给出的分数只是「像分数」的文本而已。</strong>rubric 锚点解决标准模糊，位置对调解决顺序偏见，长度归一解决字数幻觉，人工盲评做最终标尺。现在这个评分器只用来做初筛排名，最终决定仍由主管拍板——把模型放在「减少 80% 阅读量」的位置，而不是「代替人判断」的位置，这才是对它能力的正确估计。</p>
+      `
+    },
+    {
+      slug: "vector-db-hnsw-tuning",
+      category: "技术分享",
+      tags: ["AI", "向量检索", "学习笔记"],
+      date: "2026-11-25",
+      title: "给 file-manager 挑向量库：HNSW 的 M 从 16 调到 48，召回率 0.83→0.97，内存也翻了一倍",
+      excerpt: "向量库默认参数跑出来的召回率只有 83%，我还以为是 embedding 模型不行。拿暴力检索当标准答案建了评测脚本才发现，M、efConstruction、efSearch 三个旋钮各管一头；最后没选最高的那组参数，而是选了性价比那组。",
+      reading: 10,
+      content: `
+        <p>file-manager 的「智能检索」上线三个月，用户反馈一直很分裂：搜「上个月那份供应商报价单」能命中，搜「去年售后换过货的那批图纸」就找不到。我一直以为是 embedding 模型选错了，差点又去换模型。直到我写了个脚本，把 8.2 万个文件的向量做暴力检索当标准答案，才发现真正的瓶颈在向量索引的参数上——我用的 pgvector 默认配置，召回率只有 0.83。这篇文章记录我怎么把召回率调到 0.94，同时没让内存和延迟失控。</p>
+        <h2>从暴力检索开始：先有标准答案再谈优化</h2>
+        <p>file-manager 的文件索引早期是纯 numpy：把 8.2 万个 768 维向量堆成矩阵，查询时算一次余弦相似度。文件少的时候很香，1.2 万份时 P99 只要 180ms。涨到 8.2 万份后 P99 冲到 4.2 秒，前端直接转圈超时。但暴力检索有个不可替代的价值：它的结果是 100% 准确的。我用它当 ground truth，后面所有近似检索的召回率都拿它当分母。这一步是关键的——没有它，我调了半个月参数都只能靠「感觉搜得更准了」。</p>
+        <h2>HNSW 三个旋钮，我一开始一个都没动</h2>
+        <p>换成 pgvector 的 HNSW 索引后，我用的是默认值：<code>M=16</code>、<code>ef_construction=64</code>，查询时没设 <code>hnsw.ef_search</code>（默认 40）。跑评测脚本，Top-10 召回率 0.83——也就是暴力检索能找到的 10 个文件，它平均只找到 8.3 个。查文档才搞懂三个参数的含义：<strong>M</strong> 是每个节点连接的邻居数，决定图的密度和内存；<strong>ef_construction</strong> 是建索引时候选邻居池大小，决定图的质量；<strong>ef_search</strong> 是查询时候选集大小，决定精度和延迟。三者不是越高越好，而是分别花在构建时间、内存、查询延迟上。</p>
+        <pre><code>-- file-manager 最终采用的建索引语句
+CREATE INDEX ON file_vectors
+  USING hnsw (embedding vector_cosine_ops)
+  WITH (m = 32, ef_construction = 128);
+
+-- 查询时按需抬高候选集，别全局设高
+SET hnsw.ef_search = 128;
+SELECT file_id, embedding &lt;=&gt; $1 AS distance
+FROM file_vectors
+ORDER BY embedding &lt;=&gt; $1
+LIMIT 10;</code></pre>
+        <p>这里踩了第一个坑：我第一次建索引时维度写错了，报错 <code>ERROR: expected 768 dimensions, not 1024</code>。原因是嵌入模型从 bge-small（768 维）换到 bge-base（1024 维）后，旧向量没清干净，混了一批 768 维进去。教训是向量维度和模型必须绑定版本号，换模型就得重建表，不能原地追加。</p>
+        <h2>拿数字说话：我跑了 12 组参数组合</h2>
+        <p>我固定 8.2 万向量、200 条真实查询，暴力检索结果当标准答案，每组参数跑一遍算 Top-10 召回率和 P99 延迟，同时记录索引文件体积。结果很直观：M=16 那组召回 0.83、P99 21ms、索引 180MB；M=48、ef_search=200 那组召回 0.97、P99 96ms、索引 410MB；中间 M=32、ef_construction=128、ef_search=128 那组召回 0.94、P99 47ms、索引 260MB。最高那组确实最准，但延迟翻了 4.5 倍、内存翻了 2.3 倍，对用户几乎无感知的那 0.03 召回，不值这个代价。</p>
+        <pre><code>def recall_at_k(queries, truth, index, k=10, ef_search=128):
+    """用暴力检索结果 truth 当标准答案，算近似检索的 Top-K 召回率。"""
+    index.set_ef(ef_search)
+    hits = 0
+    for q, gold in zip(queries, truth):
+        pred = {r.id for r in index.search(q, k)}
+        hits += len(pred &amp; set(gold[:k])) / k
+    return hits / len(queries)
+
+# 12 组参数跑完写入 CSV：m, ef_c, ef_s, recall, p99_ms, index_mb</code></pre>
+        <h2>量化兜底：内存再砍四倍，召回只掉 0.02</h2>
+        <p>8.2 万份文件索引 260MB 还能接受，但我规划到 50 万份时得 1.6GB，服务器内存吃紧。最后加了 int8 标量量化（scalar quantization），把 float32 向量压成 int8，索引体积降到 68MB，召回率从 0.94 掉到 0.92。这个 0.02 的代价我认了——对用户来说，搜索结果里少出现一篇边缘文件，远没有「搜不出来」那么刺眼。配合前面那组参数，最终配置是 M=32 + ef_construction=128 + ef_search=128 + int8 量化，P99 48ms、召回 0.92。</p>
+        <h2>结论</h2>
+        <p>向量库调优的第一步不是调参，是先造一把尺子：用暴力检索算出标准答案，后面每一次调整才有据可依。M、ef_construction、ef_search 分别花在内存、构建时间、查询延迟上，最优解不是把它们拉满，而是找到业务能接受的延迟和内存边界内的最高召回。我现在把这套评测脚本放进 CI，每次换 embedding 模型或改索引参数都自动跑一遍——那句「感觉搜得更准了」，从此不再出现在我的周报里。</p>
+      `
+    },
+    {
+      slug: "agent-memory-layers",
+      category: "技术分享",
+      tags: ["AI", "Agent", "实践"],
+      date: "2026-11-25",
+      title: "AI 图片编辑器聊到第 40 轮就「失忆」：记忆拆成三层后，token 从 2.8 万压到 6 千",
+      excerpt: "把对话全塞进上下文，模型先报 8192 token 超限；改成滑动窗口又丢了「第一张图」。最后发现自由文本摘要会把「画笔 32px」这类关键参数抹掉，改成结构化操作日志 + 三层记忆才真正解决。",
+      reading: 9,
+      content: `
+        <p>我在做的 AI 图片编辑器有个多轮编辑场景：用户先说「把这只猫的亮度调高 20」，再说「背景换成蓝色」，最后来一句「把刚才那只猫再调亮一点」。前两轮没问题，到第 40 轮左右，模型开始把「刚才那只猫」认成另一张图，甚至报出 <code>This model's maximum context length is 8192 tokens. However, you requested 28431 tokens</code>。这一篇记录我怎么把「记忆」这件事拆开处理，把每轮请求 token 从 2.8 万压到 6 千，指代消解准确率从 61% 提到 89%。</p>
+        <h2>先试滑动窗口：省了 token，丢了历史</h2>
+        <p>最直觉的做法是只保留最近 N 轮对话。我设成最近 6 轮，token 稳稳落在预算内，但用户一句「把第一张图恢复原样」直接把模型问住了——第一张图在 30 轮之前，早被窗口切掉。我试过把 N 提到 20，token 又回到 1.9 万，而且中间那些轮次里夹着大量「嗯」「再亮一点」的无效上下文，模型反而更容易被干扰。滑动窗口解决的是长度问题，不是记忆问题。</p>
+        <h2>再试全量摘要：参数被「总结」没了</h2>
+        <p>第二版我让模型把历史对话压缩成一段摘要，每轮带上去。token 是省下来了，但出现了一个反直觉的坑：<strong>摘要天然会抹掉精确参数</strong>。原始对话里的「画笔大小 32px、坐标 (412, 287)」被总结成「用户调整了画笔」，后面用户说「把刚才那笔再放大一点」，模型已经不知道「刚才那笔」是 32px 还是 12px，只能瞎猜。我做过一次统计：摘要版保留了 71% 的编辑意图，却只保留了 23% 的具体参数。这让我意识到，编辑类 Agent 的记忆不能是自然语言，得是结构化记录。</p>
+        <pre><code>// 结构化操作日志：参数原样保留，不经过 LLM 摘要
+{
+  "turn": 17,
+  "intent": "brightness",
+  "target": "img_03_cat.png",
+  "params": { "delta": 20, "brush_px": 32, "point": [412, 287] },
+  "tool": "adjust_brightness",
+  "ts": "2026-11-25T09:12:44+08:00"
+}</code></pre>
+        <h2>三层记忆：工作、情节、语义</h2>
+        <p>最终方案是三层。第一层<strong>工作记忆</strong>：最近 3 轮原样保留，保证当前对话的自然衔接。第二层<strong>情节记忆</strong>：结构化的操作日志，每轮工具调用把目标文件、参数、时间戳记下来，不做摘要、原样存 SQLite。第三层<strong>语义记忆</strong>：把每轮的用户原话做 embedding，用户提到「刚才那只猫」时先检索最相关的历史轮次，把对应操作日志捞回来。三层拼起来送进模型：约 6 千 token，其中工作记忆 1.2 千、相关操作日志 2.8 千、图片元数据 2 千。</p>
+        <pre><code>def build_context(user_msg, session):
+    ctx  = session.recent_turns(3)                  # 工作记忆：原样
+    hits = session.semantic_search(user_msg, k=4)   # 语义记忆：检索指代
+    ops  = [session.op_log[h.turn] for h in hits]   # 情节记忆：结构化参数
+    return render(ctx, ops, session.image_meta())</code></pre>
+        <h2>踩过的坑：时间近不等于相关</h2>
+        <p>语义检索第一版我只按余弦相似度排序，结果用户说「把第二张图的猫调亮」时，检索回来的全是最近几轮「猫」的对话，而不是第 2 张图那条。修法是把时间戳和当前图片 ID 作为重排信号：<code>score = 0.7 * cosine + 0.2 * recency + 0.1 * same_image</code>。加上这个后，指代消解准确率从 61% 提到 89%。剩下的 11% 主要是用户用了全新说法指代旧图（比如把「那只猫」说成「上次那个毛茸茸的」），这个我暂时没解，只能让模型反问确认。</p>
+        <h2>结论</h2>
+        <p>Agent 的「记忆」不是一个上下文窗口能解决的：长度要靠分层压缩，指代要靠检索，精确参数要靠结构化存储。最关键的反直觉结论是——<strong>对编辑类任务，摘要是有损的，宁可存结构化日志也别存自然语言总结</strong>。现在我把操作日志直接存进 SQLite，和图片版本一一对应，顺手把「撤销到第 N 步」这个功能也做了出来：它本来就是记忆系统的副产品。</p>
+      `
+    },
+    {
       slug: "summarization-map-reduce",
       category: "技术分享",
       tags: ["AI", "摘要策略", "学习笔记"],

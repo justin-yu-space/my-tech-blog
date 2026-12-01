@@ -6,6 +6,24 @@
   <url><loc>https://justin-yu-space.github.io/my-tech-blog/tags.html</loc></url>
   <url><loc>https://justin-yu-space.github.io/my-tech-blog/archive.html</loc></url>
   <url><loc>https://justin-yu-space.github.io/my-tech-blog/about.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/hybrid-search-bm25-rrf.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/self-consistency-vote.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/reasoning-model-tradeoff.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/abstention-gate-hallucination.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/lost-in-the-middle-context.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/matryoshka-dim-truncation.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/rag-metadata-permission-filter.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/batch-api-offline-inference.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/rag-chunking-strategy.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/zero-shot-classification.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/query-rewriting-hyde.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/prompt-prefix-caching.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/llm-fault-tolerance.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/pii-redaction-before-api.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/function-calling-strict-schema.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/llm-as-judge-calibration.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/vector-db-hnsw-tuning.html</loc></url>
+  <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/agent-memory-layers.html</loc></url>
   <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/summarization-map-reduce.html</loc></url>
   <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/finetune-or-fewshot.html</loc></url>
   <url><loc>https://justin-yu-space.github.io/my-tech-blog/posts/token-billing-dashboard.html</loc></url>

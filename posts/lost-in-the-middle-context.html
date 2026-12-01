@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>把 12 份工艺卡塞进上下文后，模型只答首尾两份：中间遗忘害我返工一整晚 · JIE 的技术博客</title>
+  <meta name="description" content="检索全对、rerank 也对了，答案就躺在上下文第 6 份文档里，模型却视而不见。把关键块搬到首尾，准确率从 0.62 回到 0.89——问题不在检索，在模型读长文本的位置偏好。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/lost-in-the-middle-context.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="把 12 份工艺卡塞进上下文后，模型只答首尾两份：中间遗忘害我返工一整晚 · JIE 的技术博客" />
+  <meta property="og:description" content="检索全对、rerank 也对了，答案就躺在上下文第 6 份文档里，模型却视而不见。把关键块搬到首尾，准确率从 0.62 回到 0.89——问题不在检索，在模型读长文本的位置偏好。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/lost-in-the-middle-context.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>把 12 份工艺卡塞进上下文后，模型只答首尾两份：中间遗忘害我返工一整晚</h1><div class="article-meta"><time datetime="2026-11-30">2026年11月30日</time><span>·</span><span>约 9 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=%E9%95%BF%E4%B8%8A%E4%B8%8B%E6%96%87">#长上下文</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/lost-in-the-middle-context.html#sec-0" data-toc="sec-0">先复现：把同一段答案挪到不同位置</a></li><li><a href="posts/lost-in-the-middle-context.html#sec-1" data-toc="sec-1">踩过的坑：我一开始全往错误方向使劲</a></li><li><a href="posts/lost-in-the-middle-context.html#sec-2" data-toc="sec-2">我的解法：检索后重排，把最相关的放首尾</a></li><li><a href="posts/lost-in-the-middle-context.html#sec-3" data-toc="sec-3">结论</a></li></ul></details><div class="article-body">
+        <p>给 NPI 工艺文件系统做批量工艺问答时，我遇到一个诡异的问题：检索明明召回了对的工艺卡，rerank 也把它排进了前 3，可模型就是答不出「X374X 制动盘的淬火温度」。我把日志翻出来，那段答案白纸黑字躺在第 6 份工艺卡里，上下文窗口够用，没有任何截断。最后发现问题不在检索，也不在 Prompt，而在模型读长文本时的位置偏好——这叫 Lost in the Middle（中间遗忘）。这篇记下我做的那组位置实验、踩过的三个坑，以及最后把准确率从 0.62 拉回 0.89 的重排方案。</p>
+        <h2 id="sec-0" tabindex="-1">先复现：把同一段答案挪到不同位置</h2>
+        <p>为了确认不是检索的锅，我固定了 12 份工艺卡、每份约 800 token，总共 9600 token，把唯一包含答案的那份分别放到第 1、4、6、9、12 位，其余 11 份都是无关的相似文档。temperature 设 0，每档跑 100 道题。结果很直白：答案在第 1 位准确率 0.91，第 12 位 0.88，第 4 位 0.74，第 6 位 0.62，第 9 位 0.68。同一份材料、同一个问题、同一套参数，只是换了个位置，准确率差了 29 个百分点。模型对开头和结尾记得牢，中间那段几乎被当成背景噪声。</p>
+        <h2 id="sec-1" tabindex="-1">踩过的坑：我一开始全往错误方向使劲</h2>
+        <p>第一反应是召回坏了，我把向量库、rerank 模型全查了一遍，指标都正常。第二反应是 Prompt 不够狠，我在系统提示里加了一句「请特别注意第 6 份工艺卡」，结果准确率反而掉到 0.58——模型开始过度关注所有带编号的内容，把无关卡片里的数字也抄了进来。第三个坑更隐蔽：我以为把上下文压短就好，于是砍掉了 6 份文档，剩 6 份时准确率确实回到 0.85，但代价是另外 6 份里可能被问到的工艺参数全部丢失。靠删文档换准确率，等于把问题转嫁给下一次提问。</p>
+        <h2 id="sec-2" tabindex="-1">我的解法：检索后重排，把最相关的放首尾</h2>
+        <p>既然模型天然偏爱首尾，那就顺着它的偏好来。检索和 rerank 照常做，拿到排序后的块列表，不再按分数从高到低依次铺进上下文，而是把最高分放开头、次高分放结尾、中间的按分数从两端向中间交错填充。同时在每个块前加稳定的序号和来源标记，方便模型定位。</p>
+        <pre><code>def interleave_reorder(chunks, top_k=12):
+    """rerank 后的 chunks 已按相关度降序；把高相关块铺到首尾两端。"""
+    picked = chunks[:top_k]
+    left, right = [], []
+    for i, c in enumerate(picked):
+        (left if i % 2 == 0 else right).append(c)
+    # 左半正序、右半倒序 → 最高分在开头，次高分在结尾
+    ordered = left + right[::-1]
+    return [
+        "[文档 {}/{}] 来源:{} ".format(idx + 1, len(ordered), c["source"]) + c["text"]
+        for idx, c in enumerate(ordered)
+    ]</code></pre>
+        <p>重排后同一批 100 道题重跑，中间位置的准确率从 0.62 回到 0.89，整体 P95 从 0.71 升到 0.90。另外两个辅助手段也有效：一是把 12 份文档压成「首尾放全文、中间只放摘要句」的混合结构，token 从 9600 降到 6100；二是在问题末尾明确要求「只引用给定文档中出现的数值」，把幻觉编造从 7 例压到 1 例。</p>
+        <h2 id="sec-3" tabindex="-1">结论</h2>
+        <p>Lost in the Middle 不是检索的失败，而是模型注意力的结构性偏好。我以前的排查顺序是「检索 → Prompt → 模型」，这次证明应该先做一次位置实验：把同一份答案在上下文里挪几个位置跑一遍，成本几分钟，能直接定位问题在不在检索。真正的修复不是堆更多 token，而是承认模型读长文本有偏好，主动把关键信息放到它看得见的首尾。顺带记一笔：靠删文档换准确率是最差的方案，它把风险藏到了下一次提问里。</p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="abstention-gate-hallucination.html"><span>← 更新一篇</span><strong>检索不到时它编了一个淬火温度：给 NPI 问答加拒答门控，幻觉 18% → 2%</strong></a><a class="post-nav-item" href="matryoshka-dim-truncation.html"><span>更旧一篇 →</span><strong>把 Embedding 从 1024 维砍到 256 维：file-manager 索引体积降 73%，代价是召回掉了 3 个点</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/lost-in-the-middle-context.html#sec-0" data-toc="sec-0">先复现：把同一段答案挪到不同位置</a></li><li><a href="posts/lost-in-the-middle-context.html#sec-1" data-toc="sec-1">踩过的坑：我一开始全往错误方向使劲</a></li><li><a href="posts/lost-in-the-middle-context.html#sec-2" data-toc="sec-2">我的解法：检索后重排，把最相关的放首尾</a></li><li><a href="posts/lost-in-the-middle-context.html#sec-3" data-toc="sec-3">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

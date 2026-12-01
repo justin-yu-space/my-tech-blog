@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>给 NPI 工艺卡检索加权限过滤：搜到了别的项目，越权 7 次后我把 post-filter 换成 pre-filter · JIE 的技术博客</title>
+  <meta name="description" content="向量检索只认语义不认权限。员工用「生产模修」账号搜一句「X374X 淬火温度」，拿回来的却是另一个项目组才有权看的工艺卡；第一版在结果里过滤，Recall@5 直接从 0.85 掉到 0.31。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/rag-metadata-permission-filter.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="给 NPI 工艺卡检索加权限过滤：搜到了别的项目，越权 7 次后我把 post-filter 换成 pre-filter · JIE 的技术博客" />
+  <meta property="og:description" content="向量检索只认语义不认权限。员工用「生产模修」账号搜一句「X374X 淬火温度」，拿回来的却是另一个项目组才有权看的工艺卡；第一版在结果里过滤，Recall@5 直接从 0.85 掉到 0.31。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/rag-metadata-permission-filter.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>给 NPI 工艺卡检索加权限过滤：搜到了别的项目，越权 7 次后我把 post-filter 换成 pre-filter</h1><div class="article-meta"><time datetime="2026-11-30">2026年11月30日</time><span>·</span><span>约 10 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=%E5%85%83%E6%95%B0%E6%8D%AE%E8%BF%87%E6%BB%A4">#元数据过滤</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/rag-metadata-permission-filter.html#sec-0" data-toc="sec-0">事故复盘：语义命中，权限越界</a></li><li><a href="posts/rag-metadata-permission-filter.html#sec-1" data-toc="sec-1">第一版：post-filter，Top-K 被稀释</a></li><li><a href="posts/rag-metadata-permission-filter.html#sec-2" data-toc="sec-2">第二版：pre-filter，把权限写进查询</a></li><li><a href="posts/rag-metadata-permission-filter.html#sec-3" data-toc="sec-3">元数据建模：三个字段够用</a></li><li><a href="posts/rag-metadata-permission-filter.html#sec-4" data-toc="sec-4">踩过的坑：list 元数据与 contains 的组合</a></li><li><a href="posts/rag-metadata-permission-filter.html#sec-5" data-toc="sec-5">结论</a></li></ul></details><div class="article-body">
+        <p>给 NPI 工程文件系统的工艺卡检索做完分块、rerank、查询改写之后，Recall@5 稳定在 0.85，我以为这条线可以收工了。直到测试同事用「生产模修」账号搜了一句「X374X 制动盘淬火温度」，返回的却是另一个项目组才有权看的工艺卡。向量检索只认语义相似度，完全不认权限——这不是 bug，是我从一开始就漏掉的一层。这篇记下我把权限过滤塞进 RAG 的全过程，以及为什么「检索完再筛」这个看起来最省事的办法会把召回率打到 0.31。</p>
+        <h2 id="sec-0" tabindex="-1">事故复盘：语义命中，权限越界</h2>
+        <p>我把那次测试的日志翻出来，同一类问题一共 7 次：员工能看到不该看的项目工艺参数。根因很清楚——入库时每个块只存了 <code>text</code> 和 <code>source</code>，没有存 <code>project_id</code>、<code>stage</code>、<code>allowed_roles</code> 这些元数据。系统里本来有一套完整的权限体系：项目级可见范围、阶段级子文件夹、职位角色（项目管理员 / PD / PQE / 生产模修），但那套体系只管住了文件下载，没管住 RAG。更要命的是我最初的处理方式：前端根据角色把越权的块隐藏掉。可答案已经进了 LLM 上下文，工艺参数已经生成完了，前端隐藏只是把危险结果藏起来，没有任何意义。</p>
+        <h2 id="sec-1" tabindex="-1">第一版：post-filter，Top-K 被稀释</h2>
+        <p>最直觉的改法是「先按语义取 Top-20，再按权限筛掉没权的，剩下 5 个塞给 LLM」。我写了这么一版：</p>
+        <pre><code>def retrieve_post_filter(query, user, top_k=20):
+    hits = collection.query(query_texts=[query], n_results=top_k)
+    allowed = [
+        h for h, meta in zip(hits["documents"][0], hits["metadatas"][0])
+        if user.project_id in meta["project_ids"]
+        and user.role in meta["allowed_roles"]
+    ]
+    return allowed[:5]</code></pre>
+        <p>跑评测集，Recall@5 从 0.85 掉到 0.31。把失败题打开看就明白了：Top-20 里通常只有 3 到 5 个块属于当前用户的项目，筛完剩 3 个，其中还有 2 个只是语义相近的无关段落。<strong>post-filter 的致命问题是它在候选集之外做筛选——真正有权看且相关的块可能排在第 25 位，Top-20 阶段就已经被丢掉了。</strong>筛得越严，塞给 LLM 的上下文越差。</p>
+        <h2 id="sec-2" tabindex="-1">第二版：pre-filter，把权限写进查询</h2>
+        <p>正确的顺序是把权限条件在向量检索之前就交给索引，让索引只在有权看的文档里做相似度排序。我用的是 Chroma 的 <code>where</code> 条件：</p>
+        <pre><code>def retrieve_pre_filter(query, user, top_k=5):
+    where = {
+        "$and": [
+            {"project_ids": {"$contains": user.project_id}},
+            {"allowed_roles": {"$contains": user.role}}
+        ]
+    }
+    hits = collection.query(
+        query_texts=[query],
+        n_results=top_k,
+        where=where
+    )
+    return hits["documents"][0]</code></pre>
+        <p>同一套评测集重跑，Recall@5 回到 0.83，相比不过滤的 0.85 只掉了 2 个点，越权次数 7 → 0。<strong>这 2 个点是必须付的代价：过滤缩小了候选空间，但换来的是结果从根上就不会越权。</strong>而且 pre-filter 把安全边界放在了检索层，就算以后换了 LLM、换了 prompt，权限也不会失效。</p>
+        <h2 id="sec-3" tabindex="-1">元数据建模：三个字段够用</h2>
+        <p>过滤逻辑能不能跑对，取决于入库时的元数据。我把每个块需要携带的字段压到最少三个：<code>project_ids</code>（数组，一个块可能属于多个项目）、<code>stage</code>（阶段，用于子文件夹级联）、<code>allowed_roles</code>（展开成布尔键）。入库函数：</p>
+        <pre><code>def build_metadata(doc):
+    meta = {
+        "project_ids": [doc.project_id.upper()],
+        "stage": doc.stage,
+        "source": doc.file_name
+    }
+    for role in set(doc.allowed_roles) | {"admin"}:
+        meta["role_" + role] = True
+    return meta</code></pre>
+        <p>过滤时角色条件写成 <code>{"role_" + user.role: True}</code>，配合项目条件做 <code>$and</code>。这里有个我踩了两小时的坑，单独放在下一节讲。</p>
+        <h2 id="sec-4" tabindex="-1">踩过的坑：list 元数据与 contains 的组合</h2>
+        <p>第一版我把 <code>allowed_roles</code> 存成 JSON 字符串 <code>"['PD', 'engineer']"</code>，然后用 <code>$contains: "PD"</code> 过滤，结果一条都匹配不上——字符串包含判断是整体匹配，不是数组元素匹配。改成真正的 list 之后，Chroma 又报 <code>InvalidArgumentException: Expected where value to be str, int, float or bool</code>，因为它这一版的 <code>$contains</code> 只支持标量。最后的解法是把角色展开成一组布尔键：<code>role_PD: true</code>、<code>role_engineer: true</code>。另外两个小坑：一是项目 ID 大小写混用（<code>X374X</code> 与 <code>x374x</code>）导致过滤空集，统一 <code>upper()</code> 后解决；二是表格块从父文档继承元数据时漏了 <code>project_ids</code>，检索时静默返回 0 条，我加了入库后抽样校验才揪出来。</p>
+        <h2 id="sec-5" tabindex="-1">结论</h2>
+        <p>权限这类硬约束，绝不能放在 LLM 之后处理——答案一旦生成，藏起来也来不及了。pre-filter 相比 post-filter 的代价只是召回降 2 个点，收益却是越权归零和一条稳定的安全边界。<strong>RAG 里的「能不能看」属于检索条件，不是展示条件；把它写进 where 子句，比写在前端 if 里可靠得多。</strong></p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="matryoshka-dim-truncation.html"><span>← 更新一篇</span><strong>把 Embedding 从 1024 维砍到 256 维：file-manager 索引体积降 73%，代价是召回掉了 3 个点</strong></a><a class="post-nav-item" href="batch-api-offline-inference.html"><span>更旧一篇 →</span><strong>把工作日报的周报生成搬进 Batch API：账单 312 → 165 元，代价是等 12 小时</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/rag-metadata-permission-filter.html#sec-0" data-toc="sec-0">事故复盘：语义命中，权限越界</a></li><li><a href="posts/rag-metadata-permission-filter.html#sec-1" data-toc="sec-1">第一版：post-filter，Top-K 被稀释</a></li><li><a href="posts/rag-metadata-permission-filter.html#sec-2" data-toc="sec-2">第二版：pre-filter，把权限写进查询</a></li><li><a href="posts/rag-metadata-permission-filter.html#sec-3" data-toc="sec-3">元数据建模：三个字段够用</a></li><li><a href="posts/rag-metadata-permission-filter.html#sec-4" data-toc="sec-4">踩过的坑：list 元数据与 contains 的组合</a></li><li><a href="posts/rag-metadata-permission-filter.html#sec-5" data-toc="sec-5">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

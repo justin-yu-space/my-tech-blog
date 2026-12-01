@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>给 NPI 批量摘要加了容错层：一次 503 让 200 份工艺卡全崩，逐条落库 + 幂等键后失败率 3.1%→0.2% · JIE 的技术博客</title>
+  <meta name="description" content="我原以为「多试几次」就等于稳，结果一次全量重试把网关打挂、账单翻倍。真正的容错不是消灭失败，而是在预算内可控地失败，并且失败不留副作用。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/llm-fault-tolerance.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="给 NPI 批量摘要加了容错层：一次 503 让 200 份工艺卡全崩，逐条落库 + 幂等键后失败率 3.1%→0.2% · JIE 的技术博客" />
+  <meta property="og:description" content="我原以为「多试几次」就等于稳，结果一次全量重试把网关打挂、账单翻倍。真正的容错不是消灭失败，而是在预算内可控地失败，并且失败不留副作用。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/llm-fault-tolerance.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>给 NPI 批量摘要加了容错层：一次 503 让 200 份工艺卡全崩，逐条落库 + 幂等键后失败率 3.1%→0.2%</h1><div class="article-meta"><time datetime="2026-11-26">2026年11月26日</time><span>·</span><span>约 11 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=%E5%AE%B9%E9%94%99">#容错</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/llm-fault-tolerance.html#sec-0" data-toc="sec-0">第一次崩溃：一次 503，200 份全军覆没</a></li><li><a href="posts/llm-fault-tolerance.html#sec-1" data-toc="sec-1">天真重试：账单翻倍，还差点把网关打挂</a></li><li><a href="posts/llm-fault-tolerance.html#sec-2" data-toc="sec-2">超时预算分层：别用一个 timeout 走天下</a></li><li><a href="posts/llm-fault-tolerance.html#sec-3" data-toc="sec-3">熔断：别对已经挂掉的服务继续试</a></li><li><a href="posts/llm-fault-tolerance.html#sec-4" data-toc="sec-4">幂等键：重试绝不能重复入账</a></li><li><a href="posts/llm-fault-tolerance.html#sec-5" data-toc="sec-5">踩过的坑</a></li><li><a href="posts/llm-fault-tolerance.html#sec-6" data-toc="sec-6">结论</a></li></ul></details><div class="article-body">
+        <p>NPI 系统里有个批量摘要任务：把新上传的 200 份工艺卡交给模型，每份抽出「关键工艺参数 + 变更点」存进数据库。这个任务跑在 waitress 服务里，凌晨定时执行。上周三它第一次全线崩了——跑到第 137 份时模型服务返回 503，异常一路冒泡，批处理直接退出，前 136 份已经生成的摘要也没来得及落库，因为我把写入放在循环最后统一提交。第二天主管问「昨晚的摘要呢」，我只能回答「重跑」。这篇记下我怎么给这条链路补上容错层，把失败率从 3.1% 压到 0.2%。</p>
+        <h2 id="sec-0" tabindex="-1">第一次崩溃：一次 503，200 份全军覆没</h2>
+        <p>最初的循环是「调模型 → 拿到结果 → 存内存列表 → 循环结束统一入库」。这个结构有两个致命问题：一是没有任何超时和重试，模型服务抖一下整个任务就中断；二是结果攒在内存里，中断即全丢。当晚的日志只有一行 <code>HTTPError: 503 Service Unavailable</code>，没有 trace，也没有已完成的进度。我盯着空数据库看了十分钟，才接受「200 份要重来」这个事实。</p>
+        <p>更糟的是，重跑时前 136 份也重新调了一遍模型——同样的输入、同样的输出，白烧了一轮 token。那天我才明白：<strong>容错的第一步不是「失败后怎么办」，而是「失败时已经付出的代价能不能保住」</strong>。</p>
+        <h2 id="sec-1" tabindex="-1">天真重试：账单翻倍，还差点把网关打挂</h2>
+        <p>我第一反应是加个重试循环：<code>for i in range(5): try: ... except: continue</code>。跑了一晚，摘要是齐了，但账单从平时的 40 块涨到 93 块。查日志发现，模型服务当时处于半不可用状态，每次 503 我都立刻重试，5 次请求在 2 秒内全打过去，等于给一个已经喘不过气的服务又补了 4 刀。这就是重试最反直觉的地方：<strong>重试不会凭空消灭失败，它只是把失败复制到更多请求上</strong>。</p>
+        <p>退避 + jitter 的细节我在《模型路由与限流》那篇写过，这里不再重复。这篇我把重点放在另外两件更少被提起的事：预算和幂等。</p>
+        <h2 id="sec-2" tabindex="-1">超时预算分层：别用一个 timeout 走天下</h2>
+        <p>我原来只设了一个 <code>timeout=30</code>，结果一次卡住的请求能拖死整批。改成三层预算后，单次调用的「最坏耗时」变成可预测的：</p>
+        <pre><code>class LLMCallBudget:
+    def __init__(self, connect=2.0, read=8.0, total=12.0, max_retry=2):
+        self.connect = connect   # TCP/TLS 握手上限
+        self.read = read         # 单次响应读取上限
+        self.total = total       # 含重试的整体预算
+        self.max_retry = max_retry
+
+    def call(self, client, payload):
+        deadline = time.monotonic() + self.total
+        for attempt in range(self.max_retry + 1):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise BudgetExceeded("total budget exhausted")
+            try:
+                return client.chat(
+                    payload,
+                    timeout=(self.connect, min(self.read, left)),
+                )
+            except (ReadTimeout, HTTPError) as e:
+                if attempt == self.max_retry or (isinstance(e, HTTPError) and e.code == 400):
+                    raise
+                # 400 是请求本身错，重试无意义；其余只在剩余预算内退避重试
+                backoff = min(0.5 * 2 ** attempt, left)
+                time.sleep(backoff + random.uniform(0, 0.2))</code></pre>
+        <p>关键点是 <code>left = deadline - time.monotonic()</code>：每次重试前先算剩余预算，不够就直接放弃，绝不「为了重试而重试」。整体预算 12 秒、最多 2 次重试意味着单份工艺卡最坏 12 秒必返回，200 份的上界就可控了。另外我把 400 排除在重试之外——请求本身有问题，重试一百次也是同样的 400。</p>
+        <h2 id="sec-3" tabindex="-1">熔断：别对已经挂掉的服务继续试</h2>
+        <p>预算管的是单次调用，熔断管的是整条链路。我加了一个极简熔断器：滑动 30 秒内失败 5 次就打开，打开后 60 秒内直接抛 <code>CircuitBreakerOpen</code> 不再发请求，60 秒后放一个半开探测请求过去，成功就闭合、失败就再等 60 秒。</p>
+        <pre><code>class CircuitBreaker:
+    def __init__(self, window=30, threshold=5, cooldown=60):
+        self.failures = deque()   # 最近失败时间戳
+        self.opened_at = None
+
+    def allow(self):
+        if self.opened_at and time.time() - self.opened_at < self.cooldown:
+            raise CircuitBreakerOpen("skip call, service likely down")
+        return True
+
+    def record(self, ok):
+        now = time.time()
+        if not ok:
+            self.failures.append(now)
+        self.failures = deque(t for t in self.failures if now - t <= self.window)
+        if len(self.failures) >= self.threshold:
+            self.opened_at = now</code></pre>
+        <p>熔断上线后的第一次真实故障，它在第 3 次 503 就打开了，后面 63 份直接走降级路径，而不是傻等超时。这比「每份都重试 2 次再失败」省了将近 4 分钟。</p>
+        <h2 id="sec-4" tabindex="-1">幂等键：重试绝不能重复入账</h2>
+        <p>还有一个隐蔽的坑：一次调用超时了，但服务端其实已经处理完并返回了结果，只是响应在网络里丢了。客户端重试就成了重复请求，摘要会被写入两次——数据库里出现两条一样的工艺卡摘要。我的解法是每次调用生成幂等键 <code>idempotency_key = sha1(part_no + stage + content_hash)</code>，服务端和本地各存一张去重表，重复键直接返回第一次的结果。这样「重试」这个动作在语义上就安全了。</p>
+        <h2 id="sec-5" tabindex="-1">踩过的坑</h2>
+        <p>坑一：降级路径不能也调模型。我一开始降级是「换个便宜模型再试一次」，结果模型服务整体故障时便宜模型也挂，等于没降。现在降级改成「返回上一版人工确认过的摘要 + 标记 stale」，彻底不依赖模型。</p>
+        <p>坑二：幂等键里别放时间戳。我第一版把当前时间拼进键，等于每次重试都是新键，去重表完全失效。键只能由输入的业务字段构成。</p>
+        <p>坑三：把「部分成功」当成失败。200 份里成功 197、失败 3，我原来整个任务标红重跑，现在改成逐条记录状态，只重跑失败的那 3 份——这才是容错该有的颗粒度。</p>
+        <h2 id="sec-6" tabindex="-1">结论</h2>
+        <p>这次最大的认知修正是：<strong>容错不是「多试几次」，而是「在预算内、可控地失败，并且失败不发生副作用」</strong>。我最后落地的四层是——分层超时给上界、退避重试不发疯、熔断保护下游、幂等键保证重试安全；再加上逐条落库和只重跑失败项，把失败率从 3.1% 压到 0.2%，凌晨再也没让我重跑过整批。下次再有人说「加个重试就好了」，我会先问：预算多少？幂等怎么保证？</p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="prompt-prefix-caching.html"><span>← 更新一篇</span><strong>NPI 摘要的 system prompt 有 12000 token，一个空格让缓存命中率归零：前缀缓存踩坑记</strong></a><a class="post-nav-item" href="pii-redaction-before-api.html"><span>更旧一篇 →</span><strong>日报发给云端模型前我先做了一层脱敏：正则 + 本地小模型双通道，泄露 0 例但回填踩了四个坑</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/llm-fault-tolerance.html#sec-0" data-toc="sec-0">第一次崩溃：一次 503，200 份全军覆没</a></li><li><a href="posts/llm-fault-tolerance.html#sec-1" data-toc="sec-1">天真重试：账单翻倍，还差点把网关打挂</a></li><li><a href="posts/llm-fault-tolerance.html#sec-2" data-toc="sec-2">超时预算分层：别用一个 timeout 走天下</a></li><li><a href="posts/llm-fault-tolerance.html#sec-3" data-toc="sec-3">熔断：别对已经挂掉的服务继续试</a></li><li><a href="posts/llm-fault-tolerance.html#sec-4" data-toc="sec-4">幂等键：重试绝不能重复入账</a></li><li><a href="posts/llm-fault-tolerance.html#sec-5" data-toc="sec-5">踩过的坑</a></li><li><a href="posts/llm-fault-tolerance.html#sec-6" data-toc="sec-6">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

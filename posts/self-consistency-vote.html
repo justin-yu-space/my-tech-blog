@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱 · JIE 的技术博客</title>
+  <meta name="description" content="同一个硬度值，temperature=0 连跑 6 次有 2 次选错换算表。我原以为调低温度就够了，结果发现确定性和正确性根本不是一回事——真正的解法是故意让它随机，再投票。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/self-consistency-vote.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱 · JIE 的技术博客" />
+  <meta property="og:description" content="同一个硬度值，temperature=0 连跑 6 次有 2 次选错换算表。我原以为调低温度就够了，结果发现确定性和正确性根本不是一回事——真正的解法是故意让它随机，再投票。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/self-consistency-vote.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</h1><div class="article-meta"><time datetime="2026-12-01">2026年12月1日</time><span>·</span><span>约 9 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=%E8%87%AA%E6%B4%BD%E6%80%A7%E6%8A%95%E7%A5%A8">#自洽性投票</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/self-consistency-vote.html#sec-0" data-toc="sec-0">为什么 temperature=0 反而是坑</a></li><li><a href="posts/self-consistency-vote.html#sec-1" data-toc="sec-1">踩坑一：平局怎么破</a></li><li><a href="posts/self-consistency-vote.html#sec-2" data-toc="sec-2">踩坑二：投票会放大系统性偏差</a></li><li><a href="posts/self-consistency-vote.html#sec-3" data-toc="sec-3">踩坑三：5 倍请求触发限流</a></li><li><a href="posts/self-consistency-vote.html#sec-4" data-toc="sec-4">结论</a></li></ul></details><div class="article-body">
+        <p>Excel 硬度换算工具的 AI 助手负责一件很窄的事：用户丢进来一个「HB 值 241」，它判断该查非合金钢表还是工模具钢表。听起来简单，但边界值上老是翻车。我抽了 200 条边界样本，单次调用（temperature=0）的准确率只有 78%，而且错得很有规律——同一个输入，隔几分钟重跑有时就对了。这不是随机噪声，是模型在边界上的概率分布本来就很平，确定性的解码只是把某一个偶然的 argmax 固定了下来。这篇记下我用自洽性投票（self-consistency）把准确率拉到 89% 的过程，以及三个让我多花一天的实验。</p>
+        <h2 id="sec-0" tabindex="-1">为什么 temperature=0 反而是坑</h2>
+        <p>第一反应是把 temperature 压到 0，觉得「确定性 = 稳定 = 正确」。跑完 6 次一模一样的结果中有 2 次是错的——确定性只是把错误固定下来。正确做法是反过来：把 temperature 提到 0.7，让模型对同一道题采样 5 次，看哪张表得票最多。边界值上，5 次里有 3 次落在正确表上，多数投票就把它捞回来了。这里的关键认知是：确定性保证的是可复现，不是正确；当模型自己都不确定时，多采几次、看分布，比锁定一次输出可靠。</p>
+        <h2 id="sec-1" tabindex="-1">踩坑一：平局怎么破</h2>
+        <p>5 次采样经常出现 2:2:1 的平局，简单多数会随机挑一张表。我试了两个办法：一是用每个 answer 的平均 logprob 加权，二是固定优先规则（偏向更保守的非合金钢表）。加权投票把准确率又提了 3 个点，但要注意 logprob 在不同 token 长度上不可比——短答案天然概率高，所以要在 token 数上做长度归一。这个细节让我 debug 了大半天，因为不归一时模型几乎永远选最短的那张表名。</p>
+        <pre><code>def self_consistent_answer(question, n=5, temperature=0.7):
+    from collections import defaultdict
+    votes = defaultdict(float)
+    for _ in range(n):
+        r = call_llm(
+            prompt=question,
+            temperature=temperature,
+            top_p=0.95,
+            logprobs=True,
+        )
+        ans = r["text"].strip()
+        # logprob 按 token 数归一，避免短答案天然占优
+        votes[ans] += r["avg_logprob"] / max(1, r["token_count"])
+    return max(votes, key=votes.get)</code></pre>
+        <h2 id="sec-2" tabindex="-1">踩坑二：投票会放大系统性偏差</h2>
+        <p>最危险的坑是：如果 prompt 本身有偏见，5 次采样会一起错，投票反而让模型「更自信地错」。我把「HB 241」的提示写成「这是常见的非合金钢」，结果 5 次里有 4 次选非合金钢表——投票把一句诱导放大成了压倒性多数。解法是让 5 次采样用不同措辞的 prompt（同义改写问题、交换选项顺序），把系统性偏差打散。加上这一步后，被放大的错误从 11 条降到 3 条。</p>
+        <h2 id="sec-3" tabindex="-1">踩坑三：5 倍请求触发限流</h2>
+        <p>采样数从 1 变 5，请求量翻 5 倍，很快就撞上网关的 <code>429 Too Many Requests</code>。我加了指数退避（初始 200 毫秒、最多 4 次重试），但更重要的是加上分级：先跑 1 次，如果平均 logprob 高于 -0.25 就直接返回，只有低置信度那部分才展开 5 次采样。这样 200 条里只有 63 条走到 5 次，成本只涨 2.6 倍而不是 5 倍，准确率保住 89%。</p>
+        <h2 id="sec-4" tabindex="-1">结论</h2>
+        <p>自洽性投票的本质是用推理时的额外算力换准确率，它和微调、换模型是两条完全不同的路。我的落地原则是：只在边界样本上用，中文场景注意 logprob 的长度归一，5 次 prompt 必须做差异化改写以避免偏差被放大，并配一个置信度分级来控制成本。它救不了 prompt 本身写错的情况——那属于另一个问题。但当你发现「同一题多跑几次答案不一样」时，别急着调 temperature 到 0，那只是在掩盖模型的犹豫；把犹豫采样出来、让它投票，才是更诚实的做法。</p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="hybrid-search-bm25-rrf.html"><span>← 更新一篇</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a class="post-nav-item" href="reasoning-model-tradeoff.html"><span>更旧一篇 →</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a><a href="abstention-gate-hallucination.html"><span>2026年11月30日</span><strong>检索不到时它编了一个淬火温度：给 NPI 问答加拒答门控，幻觉 18% → 2%</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/self-consistency-vote.html#sec-0" data-toc="sec-0">为什么 temperature=0 反而是坑</a></li><li><a href="posts/self-consistency-vote.html#sec-1" data-toc="sec-1">踩坑一：平局怎么破</a></li><li><a href="posts/self-consistency-vote.html#sec-2" data-toc="sec-2">踩坑二：投票会放大系统性偏差</a></li><li><a href="posts/self-consistency-vote.html#sec-3" data-toc="sec-3">踩坑三：5 倍请求触发限流</a></li><li><a href="posts/self-consistency-vote.html#sec-4" data-toc="sec-4">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

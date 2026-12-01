@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <base href="../" />
+  <title>给 file-manager 重做 RAG 分块：一张 14 行工艺表被腰斩，改父子块后完整答案命中率 61% → 88% · JIE 的技术博客</title>
+  <meta name="description" content="换了更强 embedding、加了 rerank、做了查询改写，Recall@5 涨到 0.85，「答案缺一半」的投诉却没停。把 Top-20 块打出来才发现：七成失败是切片切错了，模型再强也变不出块里没有的信息。" />
+  <link rel="canonical" href="https://justin-yu-space.github.io/my-tech-blog/posts/rag-chunking-strategy.html" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="JIE 的技术博客" />
+  <meta property="og:title" content="给 file-manager 重做 RAG 分块：一张 14 行工艺表被腰斩，改父子块后完整答案命中率 61% → 88% · JIE 的技术博客" />
+  <meta property="og:description" content="换了更强 embedding、加了 rerank、做了查询改写，Recall@5 涨到 0.85，「答案缺一半」的投诉却没停。把 Top-20 块打出来才发现：七成失败是切片切错了，模型再强也变不出块里没有的信息。" />
+  <meta property="og:url" content="https://justin-yu-space.github.io/my-tech-blog/posts/rag-chunking-strategy.html" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="theme-color" content="#a8435f" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <script>(function(){var t="light";try{var d=matchMedia("(prefers-color-scheme: dark)").matches;t=localStorage.getItem("theme-v2")||(d?"dark":"light")}catch(e){}document.documentElement.dataset.theme=t})();</script>
+  <script>(function(){try{if(sessionStorage.getItem("jie-dissolve")==="1"){sessionStorage.removeItem("jie-dissolve");document.documentElement.classList.add("pre-dissolve")}}catch(e){}})();</script>
+  <link rel="stylesheet" href="assets/css/style.css" />
+</head>
+<body data-page="post">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="site-header"><header class="site-header"><div class="container nav-inner"><a href="index.html" class="brand" aria-label="JIE 的技术博客 首页"><span class="brand-full">JIE 的技术博客</span><span class="brand-short">JIE</span></a><nav class="nav-links" aria-label="主导航"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a></nav><div class="nav-actions"><button type="button" class="icon-btn search-trigger" data-search-open aria-label="搜索文章">🔍</button><button type="button" class="icon-btn theme-trigger" data-theme-toggle aria-label="切换深浅主题">◐</button><button type="button" class="icon-btn menu-trigger" data-menu-toggle aria-label="打开菜单" aria-expanded="false">☰</button></div></div><div class="mobile-menu" id="mobile-menu"><div class="container" style="padding-bottom:16px"><a href="index.html">首页</a><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="#" data-search-open>搜索文章</a><a href="#" data-theme-toggle>切换深浅主题</a></div></div></header></div>
+  <main id="main"><div class="article-shell"><article class="article"><p class="label-mono accent">// 技术分享</p><h1>给 file-manager 重做 RAG 分块：一张 14 行工艺表被腰斩，改父子块后完整答案命中率 61% → 88%</h1><div class="article-meta"><time datetime="2026-11-28">2026年11月28日</time><span>·</span><span>约 9 分钟</span><a class="tag" href="tags.html?tag=AI">#AI</a><a class="tag" href="tags.html?tag=RAG">#RAG</a><a class="tag" href="tags.html?tag=%E5%AD%A6%E4%B9%A0%E7%AC%94%E8%AE%B0">#学习笔记</a></div><details class="toc-inline"><summary>本文目录</summary><ul class="toc-list"><li><a href="posts/rag-chunking-strategy.html#sec-0" data-toc="sec-0">症状：检索命中了，答案却缺一半</a></li><li><a href="posts/rag-chunking-strategy.html#sec-1" data-toc="sec-1">根因：512 token 固定窗口把表格腰斩</a></li><li><a href="posts/rag-chunking-strategy.html#sec-2" data-toc="sec-2">第一版修复：按标题边界切，表格整体不拆</a></li><li><a href="posts/rag-chunking-strategy.html#sec-3" data-toc="sec-3">第二版：父子块 small-to-big，小块检索、大块喂给 LLM</a></li><li><a href="posts/rag-chunking-strategy.html#sec-4" data-toc="sec-4">三轮数字：完整答案命中率 61% → 76% → 88%</a></li><li><a href="posts/rag-chunking-strategy.html#sec-5" data-toc="sec-5">踩过的坑</a></li><li><a href="posts/rag-chunking-strategy.html#sec-6" data-toc="sec-6">结论</a></li></ul></details><div class="article-body">
+        <p>file-manager 的智能检索上线三个月，我先后换过更强的 embedding、加过 rerank、做过查询改写，60 题评测集的 Recall@5 从 0.68 一路提到 0.85。可同事的反馈始终是那句：「文件能搜到，但答案总缺一半。」我一度以为模型还不够聪明，直到把失败的 23 道题逐条打开，才发现根子不在检索模型，而在我一个月前随手定下的切片参数——固定 512 token 窗口，把一张 14 行的工艺参数表从中间劈成了两半。这篇记下我重做分块策略的全过程，以及一个反直觉的结论：换模型解决不了「切错了」的问题。</p>
+        <h2 id="sec-0" tabindex="-1">症状：检索命中了，答案却缺一半</h2>
+        <p>先看现象。评测集里有一道题：「X374X 制动盘的淬火温度和回火时间分别是多少？」检索 Top-5 里确实有那份工艺卡，rerank 后它还排在第一位，可 LLM 生成的答案里只有淬火温度，回火时间那一栏是空的。我一开始怀疑是 rerank 把正确的块挤掉了，把 Top-20 全打出来看，前 20 个块里没有任何一个同时包含这两列。<strong>这说明问题出在入库阶段——检索是在块（chunk）层面做的，块里没有的信息，模型再强也变不出来。</strong></p>
+        <h2 id="sec-1" tabindex="-1">根因：512 token 固定窗口把表格腰斩</h2>
+        <p>我去翻了索引脚本，切片逻辑是当年写 demo 时图省事留下的：按 512 token 硬切，overlap 50。那张工艺参数表在 Markdown 里是 14 行，前 7 行落在第 3 个块，后 7 行落在第 4 个块，中间只 overlap 了两行表头。检索「回火时间」时命中第 4 块，但那一块丢了「X374X 制动盘」这个主语，rerank 打分自然不高；命中第 3 块时又完全没有回火列。我把这类失败归了类：23 道失败题里，14 道是表格/清单被切断，5 道是完整段落被切成两半导致指代（「它」「该工序」）悬空，剩下 4 道才是真正的检索问题。<strong>七成失败是切片造成的。</strong></p>
+        <h2 id="sec-2" tabindex="-1">第一版修复：按标题边界切，表格整体不拆</h2>
+        <p>第一版我改了两件事：不再按 token 数硬切，而是优先在 Markdown 标题（## / ###）处断块；检测到表格则整块保留，宁可超长也不拆。切块函数核心是这样的：</p>
+        <pre><code>import re
+MAX_TOKENS = 512
+
+def split_document(md_text):
+    """按标题边界切块，表格整体保留不拆"""
+    lines = md_text.splitlines()
+    blocks, cur = [], []
+    for line in lines:
+        is_table = line.strip().startswith("|")
+        is_heading = bool(re.match(r"^#{2,3}\s", line))
+        if is_heading and cur and not is_table:
+            blocks.append("\n".join(cur))
+            cur = []
+        cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+
+    out = []
+    for b in blocks:
+        # 表格不拆；超长块才按字数二次切（中文约 2 字符/token）
+        if len(b) &lt;= MAX_TOKENS * 2 or "|" in b:
+            out.append(b)
+        else:
+            out.extend(_hard_split(b, MAX_TOKENS * 2))
+    return out</code></pre>
+        <p>注意正则里的 <code>\s</code> 和拼接里的 <code>\n</code> 在写入配置时都要双写转义，否则模板字符串会把它们吃掉——这是我第一次跑的时候切块全挤成一行的原因。</p>
+        <h2 id="sec-3" tabindex="-1">第二版：父子块 small-to-big，小块检索、大块喂给 LLM</h2>
+        <p>按标题切完，完整答案命中率从 61% 提到 76%，但没到我想停的程度——有的章节本身就长，整块塞进去后 LLM 被无关细节干扰。第二版我用了 small-to-big：用 256 token 的子块做检索（定位准），返回时把子块所属的 1024 token 父块整个喂给 LLM（上下文全）。子块继承父块的标题路径作为元数据，rerank 时用得上，跨文档检索时也能靠「X374X 制动盘 / 热处理工艺」这种路径把同类表格区分开。</p>
+        <h2 id="sec-4" tabindex="-1">三轮数字：完整答案命中率 61% → 76% → 88%</h2>
+        <p>用同一套 60 题评测集复测，结论很干净：基线（512 硬切）61%；第一版（标题边界 + 表格不拆）76%；第二版（父子块 small-to-big）88%。Recall@5 同步从 0.85 涨到 0.93，p95 延迟从 620ms 到 710ms——多出的 90ms 是父块拼接和 rerank 的代价，换来 27 个百分点的完整答案率，这笔账划算。</p>
+        <h2 id="sec-5" tabindex="-1">踩过的坑</h2>
+        <p>坑有三个。一是 overlap 别贪多：我试过把 overlap 从 50 加到 200，结果相邻块高度重复，Top-5 里塞进三个内容几乎一样的块，实际信息量反而下降，Recall@5 掉了 3 个点。二是父子块的 token 成本：父块 1024 token 喂给 LLM，单次问答输入从 2100 涨到 3400 token，一个月多花约 180 元，我给高频问题加了语义缓存才压回来。三是元数据继承：子块如果不带父块标题路径，「回火时间」会命中十几个不同零件的同类表格，rerank 根本分不清，必须把路径写进子块元数据。</p>
+        <h2 id="sec-6" tabindex="-1">结论</h2>
+        <p>分块是 RAG 里最不起眼、也最容易被低估的一环。它决定了检索粒度的上限：<strong>模型再强，也只能从你切好的块里找答案。</strong> 我的经验是——有表格和清单的工程文档，别用固定 token 硬切；先用语义边界（标题、段落）切，表格整体保留；再上 small-to-big 兼顾定位精度和上下文完整。下次遇到「搜得到但答不全」，先别急着换 embedding，把 Top-20 块打出来看看，八成是切片出了问题。</p>
+      </div><nav class="article-nav"><a class="post-nav-item" href="batch-api-offline-inference.html"><span>← 更新一篇</span><strong>把工作日报的周报生成搬进 Batch API：账单 312 → 165 元，代价是等 12 小时</strong></a><a class="post-nav-item" href="zero-shot-classification.html"><span>更旧一篇 →</span><strong>给 NPI 上 AI 文件自动归类：零样本只有 71%，卡在「生产模修」和「工艺更改」的边界上</strong></a></nav><div class="article-nav"><a class="back-link" href="../blog.html">← 返回全部文章</a></div><section class="related-posts"><h2> related / 相关阅读</h2><div class="related-grid"><a href="hybrid-search-bm25-rrf.html"><span>2026年12月1日</span><strong>给 file-manager 上 BM25 + 向量混合检索：编号搜索 Recall@5 从 0.72 到 0.86，分数直接相加却让 BM25 一家独大</strong></a><a href="self-consistency-vote.html"><span>2026年12月1日</span><strong>硬度换算边界值总判错表：让模型采样 5 次投票，准确率 78% → 89%，但 temperature=0 时白烧 5 倍钱</strong></a><a href="reasoning-model-tradeoff.html"><span>2026年11月30日</span><strong>给 NPI 工艺冲突判断换上推理模型：准确率 71% → 88%，但延迟从 1.2 秒涨到 8.4 秒</strong></a></div></section></article><aside class="toc toc-side" id="toc-side" aria-label="文章目录"><p class="toc-title">目录 / CONTENTS</p><ul class="toc-list"><li><a href="posts/rag-chunking-strategy.html#sec-0" data-toc="sec-0">症状：检索命中了，答案却缺一半</a></li><li><a href="posts/rag-chunking-strategy.html#sec-1" data-toc="sec-1">根因：512 token 固定窗口把表格腰斩</a></li><li><a href="posts/rag-chunking-strategy.html#sec-2" data-toc="sec-2">第一版修复：按标题边界切，表格整体不拆</a></li><li><a href="posts/rag-chunking-strategy.html#sec-3" data-toc="sec-3">第二版：父子块 small-to-big，小块检索、大块喂给 LLM</a></li><li><a href="posts/rag-chunking-strategy.html#sec-4" data-toc="sec-4">三轮数字：完整答案命中率 61% → 76% → 88%</a></li><li><a href="posts/rag-chunking-strategy.html#sec-5" data-toc="sec-5">踩过的坑</a></li><li><a href="posts/rag-chunking-strategy.html#sec-6" data-toc="sec-6">结论</a></li></ul></aside></div></main>
+  <div id="site-footer"><footer class="site-footer"><div class="container footer-inner"><p>© 2026 JIE · 由原生 HTML/CSS/JS 强力驱动</p><div class="footer-links"><a href="blog.html">博客</a><a href="projects.html">项目</a><a href="tags.html">标签</a><a href="archive.html">归档</a><a href="about.html">关于</a><a href="https://github.com/justin-yu-space" target="_blank" rel="noopener">GitHub</a><a href="feed.xml">RSS</a><button type="button" data-search-open>搜索</button></div></div></footer></div>
+  <div id="search-root"></div>
+  <script src="assets/data/site.js"></script>
+  <script src="assets/data/text.js"></script>
+  <script src="assets/js/components.js"></script>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>
